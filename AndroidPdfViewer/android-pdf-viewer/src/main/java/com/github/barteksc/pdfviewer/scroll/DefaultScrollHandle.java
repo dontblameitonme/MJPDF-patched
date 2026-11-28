@@ -2,7 +2,6 @@ package com.github.barteksc.pdfviewer.scroll;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
 import android.util.TypedValue;
@@ -25,6 +24,8 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
     private final static int HANDLE_LONG = 78;
     private final static int HANDLE_SHORT = 40;
     private final static int DEFAULT_TEXT_SIZE = 16;
+    public final static String DEBUG_HANDLE_DESCRIPTION = "scroll-handle";
+    public final static String DEBUG_HANDLE_LABEL_DESCRIPTION = "scroll-handle-label";
 
     private float relativeHandlerMiddle = 0f;
 
@@ -32,6 +33,8 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
     protected Context context;
     private boolean inverted;
     private final boolean showPageCount;
+    private final boolean pageSteps;
+    private float pageStepFraction;
     private PDFView pdfView;
     private float currentPos;
 
@@ -58,10 +61,15 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
     }
 
     public DefaultScrollHandle(Context context, boolean inverted, boolean showPageCount) {
+        this(context, inverted, showPageCount, false);
+    }
+
+    public DefaultScrollHandle(Context context, boolean inverted, boolean showPageCount, boolean pageSteps) {
         super(context);
         this.context = context;
         this.inverted = inverted;
         this.showPageCount = showPageCount;
+        this.pageSteps = pageSteps;
         tapGestureDetector = new TapGestureDetector(context);
         textView = new TextView(context);
         setVisibility(INVISIBLE);
@@ -73,10 +81,9 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
 
     private void setCustomColorForText(Context context) {
         TypedValue typedValue = new TypedValue();
-        boolean found = context.getTheme().resolveAttribute(R.attr.colorOnSurface, typedValue, true);
+        boolean found = context.getTheme().resolveAttribute(R.attr.colorOnSecondaryContainer, typedValue, true);
         if (found) {
-            int colorOnSurface = typedValue.data;
-            setTextColor(colorOnSurface);
+            setTextColor(typedValue.data);
         }
     }
 
@@ -84,38 +91,35 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
     @Override
     public void setupLayout(PDFView pdfView) {
         int align, width, height;
-        Drawable background;
+        int edgeMargin = getResources().getDimensionPixelSize(R.dimen.scrollHandleEdgeMargin);
+        int left = 0, top = 0, right = 0, bottom = 0;
         // determine handler position, default is right (when scrolling vertically) or bottom (when scrolling horizontally)
         if (pdfView.isSwipeVertical()) {
             width = HANDLE_LONG;
             height = HANDLE_SHORT;
             if (inverted) { // left
                 align = ALIGN_PARENT_LEFT;
-                background = ContextCompat.getDrawable(context, R.drawable.default_scroll_handle_left);
+                left = edgeMargin;
             } else { // right
                 align = ALIGN_PARENT_RIGHT;
-                background = ContextCompat.getDrawable(context, R.drawable.default_scroll_handle_right);
+                right = edgeMargin;
             }
         } else {
             width = HANDLE_SHORT;
             height = HANDLE_LONG;
             if (inverted) { // top
                 align = ALIGN_PARENT_TOP;
-                background = ContextCompat.getDrawable(context, R.drawable.default_scroll_handle_top);
+                top = edgeMargin;
             } else { // bottom
                 align = ALIGN_PARENT_BOTTOM;
-                background = ContextCompat.getDrawable(context, R.drawable.default_scroll_handle_bottom);
+                bottom = edgeMargin;
             }
         }
 
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.JELLY_BEAN) {
-            setBackgroundDrawable(background);
-        } else  {
-            setBackground(background);
-        }
+        setBackground(ContextCompat.getDrawable(context, R.drawable.default_scroll_handle));
 
         LayoutParams lp = new LayoutParams(Util.getDP(context, width), Util.getDP(context, height));
-        lp.setMargins(0, 0, 0, 0);
+        lp.setMargins(left, top, right, bottom);
 
         LayoutParams tvlp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tvlp.addRule(RelativeLayout.CENTER_IN_PARENT, RelativeLayout.TRUE);
@@ -126,6 +130,11 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
         pdfView.addView(this, lp);
 
         this.pdfView = pdfView;
+
+        if (PDFView.isDebugStateEnabled()) {
+            setContentDescription(DEBUG_HANDLE_DESCRIPTION);
+            textView.setContentDescription(DEBUG_HANDLE_LABEL_DESCRIPTION);
+        }
     }
 
     @Override
@@ -170,11 +179,11 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
         }
         float pdfViewSize = pdfView.isSwipeVertical() ? pdfView.getHeight() : pdfView.getWidth();
         float minPos = pdfView.isSwipeVertical() ? topReachLimit : 0;
-        float maxPos = pdfViewSize - Util.getDP(context, HANDLE_SHORT);
-        if (maxPos <= minPos) {
+        float target = scrollPosition(position, pdfViewSize, minPos, Util.getDP(context, HANDLE_SHORT));
+        if (Float.isNaN(target)) {
             return;
         }
-        setPositionAbsolute(minPos + position * (maxPos - minPos));
+        setPositionAbsolute(target);
     }
 
     private void setPosition(float pos) {
@@ -236,18 +245,34 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
     }
 
     private String getPageNumText(int pageNum) {
-        String pageText = String.valueOf(pageNum);
+        int rowFirstPage = pageNum;
+        int rowLastPage = pageNum;
         if (pdfView != null) {
-            int rowFirstPage = pdfView.getRowFirstPage(pageNum - 1) + 1;
-            int rowLastPage = pdfView.getRowLastPage(pageNum - 1) + 1;
-            if (rowLastPage > rowFirstPage) {
-                pageText = rowFirstPage + "-" + rowLastPage;
-            }
+            rowFirstPage = pdfView.getRowFirstPage(pageNum - 1) + 1;
+            rowLastPage = pdfView.getRowLastPage(pageNum - 1) + 1;
         }
-        if (showPageCount && pdfView != null && pdfView.getPageCount() > 0) {
-            return pageText + "/" + pdfView.getPageCount();
+        int count = showPageCount && pdfView != null ? pdfView.getPageCount() : 0;
+        return getPageNumText(pageNum, rowFirstPage, rowLastPage, count, showPageCount);
+    }
+
+    static String getPageNumText(int pageNum, int rowFirstPage, int rowLastPage,
+                                 int pageCount, boolean showPageCount) {
+        String pageText = String.valueOf(pageNum);
+        if (rowLastPage > rowFirstPage) {
+            pageText = rowFirstPage + "-" + rowLastPage;
+        }
+        if (showPageCount && pageCount > 0) {
+            return pageText + "/" + pageCount;
         }
         return pageText;
+    }
+
+    static float scrollPosition(float position, float viewSize, float minPos, float handleSize) {
+        float maxPos = viewSize - handleSize;
+        if (maxPos <= minPos) {
+            return Float.NaN;
+        }
+        return minPos + position * (maxPos - minPos);
     }
 
     @Override
@@ -309,6 +334,9 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
                 pdfView.stopFling();
                 pdfView.setRenderInteractionActive(true);
                 handler.removeCallbacks(hidePageScrollerRunnable);
+                if (pageSteps) {
+                    pageStepFraction = pdfView.getPageStepFraction();
+                }
                 if (pdfView.isSwipeVertical()) {
                     currentPos = event.getRawY() - getY();
                 }
@@ -321,13 +349,20 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
                 } else {
                     setPosition(event.getRawX() - currentPos + relativeHandlerMiddle);
                 }
-                pdfView.setPositionOffset(computePositionOffset(), false);
+                if (pageSteps) {
+                    pdfView.setPageStepPositionOffset(computePositionOffset(), pageStepFraction, false);
+                } else {
+                    pdfView.setPositionOffset(computePositionOffset(), false);
+                }
                 return true;
             case MotionEvent.ACTION_CANCEL:
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
                 dragging = false;
                 pdfView.setRenderInteractionActive(false);
+                if (pageSteps) {
+                    setScroll(pdfView.getPositionOffset());
+                }
                 pdfView.performPageSnap();
                 return true;
         }
@@ -346,7 +381,11 @@ public class DefaultScrollHandle extends RelativeLayout implements ScrollHandle 
             pos = getX();
         }
         float minPos = pdfView.isSwipeVertical() ? topReachLimit : 0;
-        float maxPos = pdfViewSize - Util.getDP(context, HANDLE_SHORT);
+        return computePositionOffset(pos, pdfViewSize, minPos, Util.getDP(context, HANDLE_SHORT));
+    }
+
+    static float computePositionOffset(float pos, float viewSize, float minPos, float handleSize) {
+        float maxPos = viewSize - handleSize;
         if (maxPos <= minPos) {
             return 0;
         }

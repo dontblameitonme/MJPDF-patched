@@ -4,36 +4,40 @@ package com.gitlab.mudlej.MjPdfReader.ui.reader.navigation
 
 import android.app.Activity
 import android.content.Intent
-import android.content.res.ColorStateList
-import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
-import android.widget.ImageButton
-import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.gitlab.mudlej.MjPdfReader.BuildConfig
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.debug.SearchTestHooks
 import com.gitlab.mudlej.MjPdfReader.data.Preferences
 import com.gitlab.mudlej.MjPdfReader.ui.reader.DocumentState
 import com.gitlab.mudlej.MjPdfReader.pdf.PDF
 import com.gitlab.mudlej.MjPdfReader.pdf.SearchResult
 import com.gitlab.mudlej.MjPdfReader.pdf.grantPdfReadAccess
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityMainBinding
+import com.gitlab.mudlej.MjPdfReader.databinding.SnackbarSearchControlsBinding
 import com.gitlab.mudlej.MjPdfReader.ui.search.SearchActivity
 import com.gitlab.mudlej.MjPdfReader.ui.search.SearchCoordinator
 import com.gitlab.mudlej.MjPdfReader.ui.search.SearchSessionCache
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
 import com.gitlab.mudlej.MjPdfReader.core.text.NormalizedTextMapper
-import com.google.android.material.color.MaterialColors
-import com.google.android.material.shape.MaterialShapeDrawable
-import com.google.android.material.shape.ShapeAppearanceModel
+import com.github.barteksc.pdfviewer.PDFView
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.max
@@ -47,49 +51,46 @@ class SearchNavigationController(
     private val historyManager: ReaderHistoryManager,
     private val scope: CoroutineScope,
     private val launchSearch: (Intent) -> Unit,
+    private val onTopBarBottomChanged: (Int) -> Unit = {},
 ) {
 
-    private var hits: List<SearchSessionCache.Hit> = emptyList()
-    private var currentPosition = -1
-    private var hasFullSession = false
-    private var subscribedToActiveSearch = false
+    private val cursor = SearchHitCursor()
     private var query = ""
     private var ignoreAccents = false
-    private var pendingAutoJump = false
-    private var autoJumpAnchorPage = 0
     private var activeHighlightPageNumber: Int? = null
     private var snackbar: Snackbar? = null
+    private var barBaseTopMargin: Int? = null
+    private var publishedTopBarBottom = 0
     private var counterView: TextView? = null
     private var messageView: TextView? = null
     private var pendingLabelRestore: Runnable? = null
-    private var previousButton: ImageButton? = null
-    private var nextButton: ImageButton? = null
+    private var previousButton: View? = null
+    private var nextButton: View? = null
     private var showHitJob: Job? = null
     private var rawTextCachePage = -1
     private var rawTextCache: String? = null
+    private var hitsByPageSource: List<SearchSessionCache.Hit>? = null
+    private var hitsByPage: Map<Int, List<SearchSessionCache.Hit>> = emptyMap()
+    private val pageMatches = HashMap<Int, PageMatches>()
+    private val pendingMatchPages = HashSet<Int>()
+    private val matchJobs = ArrayList<Job>()
+    private var matchGeneration = 0
+    private val matchSource = PDFView.SearchMatchSource { pageIndex -> peekOtherMatches(pageIndex) }
 
     private val activeSearchListener = object : SearchCoordinator.Listener {
         override fun onProgress(pagesScanned: Int, pageCount: Int) = Unit
 
         override fun onResults(results: List<SearchResult>, finished: Boolean) {
-            if (!subscribedToActiveSearch) {
+            if (!cursor.subscribedToActiveSearch) {
                 return
             }
-            val currentResultIndex = hits.getOrNull(currentPosition)?.resultIndex
-            hits = SearchCoordinator.appendHits(hits, results)
-            if (finished) {
-                subscribedToActiveSearch = false
-                hasFullSession = hits.isNotEmpty()
-            }
-            if (pendingAutoJump) {
-                maybeAutoJump(finished)
+            val wasPending = cursor.pendingAutoJump
+            cursor.onResults(results, finished)
+            if (wasPending) {
+                maybeAutoJump()
                 updateControls()
                 return
             }
-            currentPosition = hits
-                .indexOfFirst { it.resultIndex == currentResultIndex }
-                .takeIf { it >= 0 }
-                ?: currentPosition.coerceIn(0, hits.lastIndex.coerceAtLeast(0))
             updateControls()
         }
     }
@@ -102,9 +103,10 @@ class SearchNavigationController(
             ?: pdf.lastQuery?.trim().orEmpty()
         ignoreAccents = resultIgnoreAccents
         unsubscribeFromActiveSearch()
+        clearPageMatches()
         val session = SearchSessionCache.get(pdf.fileHash, query, ignoreAccents)
-        hasFullSession = session != null
-        hits = session?.hits?.sortedBy { it.resultIndex }
+        cursor.hasFullSession = session != null
+        cursor.hits = session?.hits?.sortedBy { it.resultIndex }
             ?: listOf(
                 SearchSessionCache.Hit(
                     pageNumber = searchResult.pageNumber,
@@ -116,13 +118,10 @@ class SearchNavigationController(
                 )
             )
         if (session == null) {
-            subscribedToActiveSearch =
+            cursor.subscribedToActiveSearch =
                 SearchCoordinator.subscribeIfRunning(pdf.fileHash, query, ignoreAccents, activeSearchListener)
         }
-        currentPosition = hits
-            .indexOfFirst { it.resultIndex == searchResult.searchResultIndexInList }
-            .takeIf { it >= 0 }
-            ?: 0
+        cursor.restorePosition(searchResult.searchResultIndexInList)
         historyManager.recordJump(ReaderHistoryManager.Origin.SEARCH, searchResult.pageNumber - 1)
         showSnackbar()
         showCurrentHit()
@@ -132,27 +131,27 @@ class SearchNavigationController(
         reset()
         query = rawQuery.trim()
         ignoreAccents = rawIgnoreAccents
-        autoJumpAnchorPage = binding.pdfView.visiblePageIndex
+        cursor.autoJumpAnchorPage = binding.pdfView.visiblePageIndex
         val session = SearchSessionCache.get(pdf.fileHash, query, ignoreAccents)
         if (session != null) {
-            hasFullSession = true
-            hits = session.hits.sortedBy { it.resultIndex }
+            cursor.hasFullSession = true
+            cursor.hits = session.hits.sortedBy { it.resultIndex }
             showSnackbar()
-            if (hits.isEmpty()) {
+            if (cursor.hits.isEmpty()) {
                 enterNoResultsState()
                 updateControls()
                 return
             }
-            currentPosition = hits
-                .indexOfFirst { it.pageNumber - 1 >= autoJumpAnchorPage }
+            cursor.currentPosition = cursor.hits
+                .indexOfFirst { it.pageNumber - 1 >= cursor.autoJumpAnchorPage }
                 .takeIf { it >= 0 }
                 ?: 0
-            historyManager.recordJump(ReaderHistoryManager.Origin.SEARCH, hits[currentPosition].pageNumber - 1)
+            historyManager.recordJump(ReaderHistoryManager.Origin.SEARCH, cursor.hits[cursor.currentPosition].pageNumber - 1)
             showCurrentHit()
             return
         }
-        pendingAutoJump = true
-        subscribedToActiveSearch = true
+        cursor.pendingAutoJump = true
+        cursor.subscribedToActiveSearch = true
         showSnackbar()
         updateControls()
         SearchCoordinator.startOrSubscribe(
@@ -166,52 +165,111 @@ class SearchNavigationController(
         )
     }
 
-    private fun maybeAutoJump(finished: Boolean) {
-        val position = hits.indexOfFirst { it.pageNumber - 1 >= autoJumpAnchorPage }
-        if (position >= 0) {
-            pendingAutoJump = false
-            currentPosition = position
-            historyManager.recordJump(ReaderHistoryManager.Origin.SEARCH, hits[position].pageNumber - 1)
+    private fun maybeAutoJump() {
+        val position = cursor.autoJumpTarget()
+        if (position != null) {
+            historyManager.recordJump(ReaderHistoryManager.Origin.SEARCH, cursor.hits[position].pageNumber - 1)
             showCurrentHit()
-            return
-        }
-        if (!finished) {
-            return
-        }
-        pendingAutoJump = false
-        if (hits.isEmpty()) {
+        } else if (cursor.noResults) {
             enterNoResultsState()
-            return
         }
-        currentPosition = 0
-        historyManager.recordJump(ReaderHistoryManager.Origin.SEARCH, hits[0].pageNumber - 1)
-        showCurrentHit()
     }
 
     private fun unsubscribeFromActiveSearch() {
-        pendingAutoJump = false
-        subscribedToActiveSearch = false
+        cursor.pendingAutoJump = false
+        cursor.subscribedToActiveSearch = false
         SearchCoordinator.unsubscribe(activeSearchListener)
     }
 
     fun clearHighlight() {
-        activeHighlightPageNumber?.let { pageNumber ->
-            binding.pdfView.clearSearchResultsHighlight(pageNumber)
-            activeHighlightPageNumber = null
+        showHitJob?.cancel()
+        showHitJob = null
+        clearPageMatches()
+        binding.pdfView.clearSearchMatches()
+        activeHighlightPageNumber = null
+    }
+
+    private fun clearPageMatches() {
+        matchGeneration++
+        matchJobs.forEach { it.cancel() }
+        matchJobs.clear()
+        pendingMatchPages.clear()
+        pageMatches.clear()
+        hitsByPageSource = null
+        hitsByPage = emptyMap()
+    }
+
+    private fun peekOtherMatches(pageIndex: Int): Array<Rect>? {
+        val hits = hitsOnPage(pageIndex) ?: return null
+        val matches = pageMatches[pageIndex]
+        if (matches == null || matches.hitCount != hits.size) {
+            requestPageMatches(pageIndex, hits)
         }
+        val currentResultIndex = cursor.hits.getOrNull(cursor.currentPosition)?.resultIndex
+        return matches?.excluding(currentResultIndex)
+    }
+
+    private fun hitsOnPage(pageIndex: Int): List<SearchSessionCache.Hit>? {
+        val hits = cursor.hits
+        if (hitsByPageSource !== hits) {
+            hitsByPageSource = hits
+            hitsByPage = hits.groupBy { it.pageNumber - 1 }
+        }
+        return hitsByPage[pageIndex]
+    }
+
+    private fun requestPageMatches(pageIndex: Int, hits: List<SearchSessionCache.Hit>) {
+        if (!pendingMatchPages.add(pageIndex)) {
+            return
+        }
+        val generation = matchGeneration
+        val matchQueryLength = query.length
+        val job = scope.launch {
+            val bounds = withContext(Dispatchers.IO) {
+                val rawText = binding.pdfView.getPageRawText(pageIndex + 1)
+                hitBounds(pageIndex + 1, hits, rawText, matchQueryLength)
+            }
+            if (generation != matchGeneration) {
+                return@launch
+            }
+            pendingMatchPages.remove(pageIndex)
+            pageMatches[pageIndex] =
+                PageMatches(hits.size, hits.indices.associate { hits[it].resultIndex to bounds[it] })
+            binding.pdfView.invalidate()
+        }
+        matchJobs.removeAll { it.isCompleted }
+        matchJobs.add(job)
+    }
+
+    private suspend fun hitBounds(
+        pageNumber: Int,
+        hits: List<SearchSessionCache.Hit>,
+        rawText: String,
+        queryLength: Int,
+    ): Array<Array<Rect>> {
+        val index = NormalizedTextMapper.Index(rawText)
+        val starts = IntArray(hits.size)
+        val counts = IntArray(hits.size)
+        hits.forEachIndexed { position, hit ->
+            currentCoroutineContext().ensureActive()
+            val matchLength = if (hit.matchLength > 0) hit.matchLength else queryLength
+            val rawRange = index.toRawRange(hit.originalIndex, matchLength) ?: return@forEachIndexed
+            starts[position] = rawRange.first
+            counts[position] = rawRange.last + 1 - rawRange.first
+        }
+        currentCoroutineContext().ensureActive()
+        return binding.pdfView.getPageTextBounds(pageNumber, starts, counts)
     }
 
     fun reset() {
         unsubscribeFromActiveSearch()
-        showHitJob?.cancel()
-        showHitJob = null
         rawTextCachePage = -1
         rawTextCache = null
         clearHighlight()
         dismissSnackbar()
-        hits = emptyList()
-        currentPosition = -1
-        hasFullSession = false
+        cursor.hits = emptyList()
+        cursor.currentPosition = -1
+        cursor.hasFullSession = false
     }
 
     fun resetAndReload() {
@@ -230,6 +288,8 @@ class SearchNavigationController(
         cancelPendingLabelRestore()
         snackbar?.dismiss()
         snackbar = null
+        barBaseTopMargin = null
+        notifyTopBarBottom(0)
         counterView = null
         messageView = null
         previousButton = null
@@ -241,7 +301,7 @@ class SearchNavigationController(
             return
         }
         val bar = AppSnackbar.make(binding.root, activity.getString(R.string.results), Snackbar.LENGTH_INDEFINITE)
-        bar.setAction(activity.getString(R.string.done)) {
+        bar.setAction(activity.getString(R.string.cleared_done)) {
             SearchCoordinator.cancel(pdf.fileHash, query, ignoreAccents)
             unsubscribeFromActiveSearch()
             clearHighlight()
@@ -253,6 +313,8 @@ class SearchNavigationController(
                     clearHighlight()
                     cancelPendingLabelRestore()
                     snackbar = null
+                    barBaseTopMargin = null
+                    notifyTopBarBottom(0)
                     counterView = null
                     messageView = null
                     previousButton = null
@@ -260,138 +322,90 @@ class SearchNavigationController(
                 }
             }
         })
-        val textView = bar.view.findViewById<TextView>(com.google.android.material.R.id.snackbar_text)
-        textView.paintFlags = textView.paintFlags or Paint.UNDERLINE_TEXT_FLAG
-        textView.setOnClickListener { openResultsList() }
-        messageView = textView
-        val density = activity.resources.displayMetrics.density
-        val onSurface = MaterialColors.getColor(binding.root, com.google.android.material.R.attr.colorOnSurface)
-        val highlight = ColorStateList.valueOf(
-            MaterialColors.getColor(binding.root, android.R.attr.colorControlHighlight)
-        )
-
-        fun borderlessRipple(cornerSize: Float): RippleDrawable {
-            val shape = ShapeAppearanceModel.builder().setAllCornerSizes(cornerSize).build()
-            return RippleDrawable(highlight, null, MaterialShapeDrawable(shape))
+        bar.view.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            if (snackbar === bar) {
+                publishTopBarBottom(view)
+            }
         }
-
-        (textView.parent as? LinearLayout)?.let { content ->
-            val buttonSize = (40 * density).toInt()
-
-            fun navigationButton(
-                iconRes: Int,
-                descriptionRes: Int,
-                marginStartDp: Int,
-                marginEndDp: Int,
-                onClick: () -> Unit,
-            ): ImageButton {
-                return ImageButton(activity).apply {
-                    layoutParams = LinearLayout.LayoutParams(buttonSize, buttonSize).apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                        marginStart = (marginStartDp * density).toInt()
-                        marginEnd = (marginEndDp * density).toInt()
-                    }
-                    setImageResource(iconRes)
-                    imageTintList = ColorStateList.valueOf(onSurface)
-                    background = borderlessRipple(buttonSize / 2f)
-                    contentDescription = activity.getString(descriptionRes)
-                    setOnClickListener { onClick() }
-                }
+        val marginRefresher = ViewTreeObserver.OnGlobalLayoutListener {
+            if (snackbar === bar) {
+                refreshTopMargin(bar.view)
+            }
+        }
+        bar.view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) {
+                view.viewTreeObserver.addOnGlobalLayoutListener(marginRefresher)
             }
 
-            val previous = navigationButton(R.drawable.ic_chevron_left, R.string.previous_search_result, 12, 10, ::showPrevious)
-            val counter = TextView(activity).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    gravity = Gravity.CENTER_VERTICAL
-                    marginStart = (4 * density).toInt()
-                    marginEnd = (4 * density).toInt()
-                }
-                minWidth = (48 * density).toInt()
-                setPadding((8 * density).toInt(), 0, (8 * density).toInt(), 0)
-                gravity = Gravity.CENTER
-                setTextColor(onSurface)
-                textSize = 14f
+            override fun onViewDetachedFromWindow(view: View) {
+                view.viewTreeObserver.removeOnGlobalLayoutListener(marginRefresher)
             }
-            val next = navigationButton(R.drawable.ic_chevron_right, R.string.next_search_result, 10, 12, ::showNext)
-
-            val insertIndex = content.indexOfChild(textView) + 1
-            content.addView(previous, insertIndex)
-            content.addView(counter, insertIndex + 1)
-            content.addView(next, insertIndex + 2)
-            previousButton = previous
-            counterView = counter
-            nextButton = next
+        })
+        val textView = bar.actionMessage { openResultsList() }
+        messageView = textView
+        (textView.parent as? ViewGroup)?.let { content ->
+            val controls = SnackbarSearchControlsBinding.inflate(LayoutInflater.from(content.context), content)
+            content.findViewById<View>(com.google.android.material.R.id.snackbar_action)?.let { action ->
+                content.removeView(action)
+                content.addView(action)
+            }
+            controls.searchPreviousButton.setOnClickListener { showPrevious() }
+            controls.searchNextButton.setOnClickListener { showNext() }
+            previousButton = controls.searchPreviousButton
+            counterView = controls.searchCounter
+            nextButton = controls.searchNextButton
         }
         snackbar = bar
         bar.show()
     }
 
     private fun showPrevious() {
-        if (hits.isEmpty()) {
-            return
-        }
-        if (pendingAutoJump) {
-            pendingAutoJump = false
-            currentPosition = hits.lastIndex
-        }
-        else if (hits.size < 2) {
-            return
-        }
-        else {
-            currentPosition = if (currentPosition > 0) currentPosition - 1 else hits.lastIndex
+        if (!cursor.previous()) return
+        if (BuildConfig.DEBUG) {
+            SearchTestHooks.noteNavigationAction()
         }
         showCurrentHit()
     }
 
     private fun showNext() {
-        if (hits.isEmpty()) {
-            return
-        }
-        if (pendingAutoJump) {
-            pendingAutoJump = false
-            currentPosition = 0
-        }
-        else if (hits.size < 2) {
-            return
-        }
-        else {
-            currentPosition = if (currentPosition < hits.lastIndex) currentPosition + 1 else 0
+        if (!cursor.next()) return
+        if (BuildConfig.DEBUG) {
+            SearchTestHooks.noteNavigationAction()
         }
         showCurrentHit()
     }
 
     private fun showCurrentHit() {
         cancelPendingLabelRestore()
-        val hit = hits.getOrNull(currentPosition) ?: return
+        val hit = cursor.hits.getOrNull(cursor.currentPosition) ?: return
         showHitJob?.cancel()
+        val failHighlight = BuildConfig.DEBUG && SearchTestHooks.consumeSearchHighlightFailure()
+        val matchQueryLength = query.length
         showHitJob = scope.launch {
             val cached = if (rawTextCachePage == hit.pageNumber) rawTextCache else null
-            val rawText = cached ?: withContext(Dispatchers.IO) {
-                binding.pdfView.getPageRawText(hit.pageNumber)
+            val (rawText, textBounds) = withContext(Dispatchers.IO) {
+                val text = cached ?: binding.pdfView.getPageRawText(hit.pageNumber)
+                val bounds = if (failHighlight) {
+                    emptyArray()
+                } else {
+                    hitBounds(hit.pageNumber, listOf(hit), text, matchQueryLength)[0]
+                }
+                text to bounds
             }
-            if (hits.getOrNull(currentPosition) !== hit) {
+            if (cursor.hits.getOrNull(cursor.currentPosition) !== hit) {
                 return@launch
             }
             rawTextCachePage = hit.pageNumber
             rawTextCache = rawText
-            applyCurrentHit(hit, rawText)
+            applyCurrentHit(hit, textBounds)
         }
     }
 
-    private fun applyCurrentHit(hit: SearchSessionCache.Hit, rawText: String) {
-        clearHighlight()
-        val matchLength = if (hit.matchLength > 0) hit.matchLength else query.length
-        val rawRange = NormalizedTextMapper.toRawRange(rawText, hit.originalIndex, matchLength)
-        val textBounds = if (rawRange == null) {
-            emptyArray<Rect>()
-        } else {
-            binding.pdfView.createHighlightText(
-                hit.pageNumber, rawRange.first, rawRange.last + 1 - rawRange.first, true)
-        }
+    private fun applyCurrentHit(hit: SearchSessionCache.Hit, textBounds: Array<Rect>) {
+        binding.pdfView.showCurrentSearchMatch(hit.pageNumber, textBounds)
+        binding.pdfView.setSearchMatchSource(matchSource)
         if (textBounds.isEmpty()) {
+            activeHighlightPageNumber = null
             showFailedToHighlightMessage()
             binding.pdfView.jumpUsingPageNumber(hit.pageNumber)
         }
@@ -455,14 +469,74 @@ class SearchNavigationController(
         } else {
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         }
-        if (params.gravity != gravity) {
+        val baseTopMargin = barBaseTopMargin ?: params.topMargin.also { barBaseTopMargin = it }
+        val topMargin = if (nearBottom) topMarginBelowBars(bar.view, baseTopMargin) else baseTopMargin
+        if (params.gravity != gravity || params.topMargin != topMargin) {
             params.gravity = gravity
+            params.topMargin = topMargin
             bar.view.layoutParams = params
         }
     }
 
+    private fun refreshTopMargin(barView: View) {
+        val params = barView.layoutParams as? FrameLayout.LayoutParams ?: return
+        val baseTopMargin = barBaseTopMargin ?: return
+        if (params.gravity and Gravity.VERTICAL_GRAVITY_MASK != Gravity.TOP) {
+            return
+        }
+        val topMargin = topMarginBelowBars(barView, baseTopMargin)
+        if (params.topMargin != topMargin) {
+            params.topMargin = topMargin
+            barView.layoutParams = params
+        }
+    }
+
+    private fun publishTopBarBottom(barView: View) {
+        val params = barView.layoutParams as? FrameLayout.LayoutParams
+        val parent = barView.parent as? View
+        val atTop = params != null && params.gravity and Gravity.VERTICAL_GRAVITY_MASK == Gravity.TOP
+        if (!atTop || parent == null || !barView.isAttachedToWindow) {
+            notifyTopBarBottom(0)
+            return
+        }
+        val parentLocation = IntArray(2)
+        parent.getLocationInWindow(parentLocation)
+        notifyTopBarBottom(parentLocation[1] + barView.bottom)
+    }
+
+    private fun notifyTopBarBottom(bottomInWindow: Int) {
+        if (bottomInWindow == publishedTopBarBottom) {
+            return
+        }
+        publishedTopBarBottom = bottomInWindow
+        onTopBarBottomChanged(bottomInWindow)
+    }
+
+    private fun topMarginBelowBars(barView: View, baseTopMargin: Int): Int {
+        val parent = barView.parent as? View ?: return baseTopMargin
+        val parentLocation = IntArray(2)
+        parent.getLocationInWindow(parentLocation)
+        val statusBarBottom = ViewCompat.getRootWindowInsets(parent)
+            ?.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            ?.top ?: 0
+        return SearchBarPlacement.topMargin(baseTopMargin, parentLocation[1], statusBarBottom, visibleAppBarBottom())
+    }
+
+    private fun visibleAppBarBottom(): Int {
+        if ((activity as? AppCompatActivity)?.supportActionBar?.isShowing != true) {
+            return 0
+        }
+        val container = activity.findViewById<View>(androidx.appcompat.R.id.action_bar_container) ?: return 0
+        if (!container.isShown) {
+            return 0
+        }
+        val location = IntArray(2)
+        container.getLocationInWindow(location)
+        return location[1] + container.height
+    }
+
     private fun updateControls() {
-        val controlsVisible = (hasFullSession || subscribedToActiveSearch) && hits.isNotEmpty()
+        val controlsVisible = cursor.controlsVisible()
         val visibility = if (controlsVisible) View.VISIBLE else View.GONE
         previousButton?.visibility = visibility
         counterView?.visibility = visibility
@@ -470,12 +544,12 @@ class SearchNavigationController(
         if (!controlsVisible) {
             return
         }
-        counterView?.text = activity.getString(R.string.search_result_counter, currentPosition + 1, hits.size)
-        setButtonEnabled(previousButton, hits.size > 1)
-        setButtonEnabled(nextButton, hits.size > 1)
+        counterView?.text = activity.getString(R.string.search_result_counter, cursor.currentPosition + 1, cursor.hits.size)
+        setButtonEnabled(previousButton, cursor.hits.size > 1)
+        setButtonEnabled(nextButton, cursor.hits.size > 1)
     }
 
-    private fun setButtonEnabled(button: ImageButton?, enabled: Boolean) {
+    private fun setButtonEnabled(button: View?, enabled: Boolean) {
         button?.isEnabled = enabled
         button?.alpha = if (enabled) 1f else 0.35f
     }
@@ -483,13 +557,13 @@ class SearchNavigationController(
     private fun enterNoResultsState() {
         val label = messageView ?: return
         label.text = activity.getString(R.string.search_no_results)
-        label.paintFlags = label.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
         label.setOnClickListener(null)
         label.isClickable = false
+        label.isEnabled = false
     }
 
     private fun openResultsList() {
-        pendingAutoJump = false
+        cursor.pendingAutoJump = false
         Intent(activity, SearchActivity::class.java).also { searchIntent ->
             searchIntent.putExtra(PDF.filePathKey, pdf.uri.toString())
             searchIntent.putExtra(PDF.passwordKey, pdf.password)
@@ -498,7 +572,7 @@ class SearchNavigationController(
             if (query.isNotBlank()) {
                 searchIntent.putExtra(PDF.searchQueryKey, query)
             }
-            hits.getOrNull(currentPosition)?.let { hit ->
+            cursor.hits.getOrNull(cursor.currentPosition)?.let { hit ->
                 searchIntent.putExtra(PDF.resultPositionInListKey, hit.resultIndex)
             }
             searchIntent.grantPdfReadAccess(pdf.uri.toString())
@@ -510,4 +584,99 @@ class SearchNavigationController(
         private const val BOTTOM_AREA_START = 0.6f
         private const val FAILED_HIGHLIGHT_LABEL_MILLIS = 1600L
     }
+}
+
+internal class PageMatches(val hitCount: Int, private val bounds: Map<Int, Array<Rect>>) {
+    private var excludedResultIndex: Int? = null
+    private var others: Array<Rect>? = null
+
+    fun excluding(resultIndex: Int?): Array<Rect> {
+        val cached = others
+        if (cached != null && excludedResultIndex == resultIndex) {
+            return cached
+        }
+        val result = bounds.entries
+            .filter { it.key != resultIndex }
+            .flatMap { it.value.asList() }
+            .toTypedArray()
+        excludedResultIndex = resultIndex
+        others = result
+        return result
+    }
+}
+
+internal class SearchHitCursor {
+    var hits: List<SearchSessionCache.Hit> = emptyList()
+    var currentPosition = -1
+    var hasFullSession = false
+    var subscribedToActiveSearch = false
+    var pendingAutoJump = false
+    var autoJumpAnchorPage = 0
+    private var finished = false
+    var noResults = false
+        private set
+
+    fun onResults(results: List<SearchResult>, finished: Boolean) {
+        val currentResultIndex = hits.getOrNull(currentPosition)?.resultIndex
+        hits = SearchCoordinator.appendHits(hits, results)
+        this.finished = finished
+        if (finished) {
+            subscribedToActiveSearch = false
+            hasFullSession = hits.isNotEmpty()
+        }
+        if (pendingAutoJump) return
+        currentPosition = hits.indexOfFirst { it.resultIndex == currentResultIndex }
+            .takeIf { it >= 0 }
+            ?: currentPosition.coerceIn(0, hits.lastIndex.coerceAtLeast(0))
+    }
+
+    fun restorePosition(resultIndex: Int) {
+        currentPosition = hits.indexOfFirst { it.resultIndex == resultIndex }.takeIf { it >= 0 } ?: 0
+    }
+
+    fun autoJumpTarget(): Int? {
+        noResults = false
+        val position = hits.indexOfFirst { it.pageNumber - 1 >= autoJumpAnchorPage }
+        if (position >= 0) {
+            pendingAutoJump = false
+            currentPosition = position
+            return position
+        }
+        if (!finished) return null
+        pendingAutoJump = false
+        if (hits.isEmpty()) {
+            noResults = true
+            return null
+        }
+        currentPosition = 0
+        return 0
+    }
+
+    fun previous(): Boolean {
+        if (hits.isEmpty()) return false
+        if (pendingAutoJump) {
+            pendingAutoJump = false
+            currentPosition = hits.lastIndex
+        } else if (hits.size < 2) {
+            return false
+        } else {
+            currentPosition = if (currentPosition > 0) currentPosition - 1 else hits.lastIndex
+        }
+        return true
+    }
+
+    fun next(): Boolean {
+        if (hits.isEmpty()) return false
+        if (pendingAutoJump) {
+            pendingAutoJump = false
+            currentPosition = 0
+        } else if (hits.size < 2) {
+            return false
+        } else {
+            currentPosition = if (currentPosition < hits.lastIndex) currentPosition + 1 else 0
+        }
+        return true
+    }
+
+    fun controlsVisible(): Boolean = (hasFullSession || subscribedToActiveSearch) && hits.isNotEmpty()
 }

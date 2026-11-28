@@ -14,21 +14,26 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.debug.DebugRootDescription
 import com.gitlab.mudlej.MjPdfReader.core.io.appDateTimeFormatter
 import com.gitlab.mudlej.MjPdfReader.core.io.convertDateString
+import com.gitlab.mudlej.MjPdfReader.core.io.localizeDate
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
 import com.gitlab.mudlej.MjPdfReader.core.ui.attachFilterSearchView
 import com.gitlab.mudlej.MjPdfReader.core.ui.configureSearchIcon
+import com.gitlab.mudlej.MjPdfReader.core.ui.launchPicker
 import com.gitlab.mudlej.MjPdfReader.core.ui.setupScreenChrome
 import com.gitlab.mudlej.MjPdfReader.core.ui.applyIncognitoNightModeFromIntent
 import com.gitlab.mudlej.MjPdfReader.core.ui.applyIncognitoOverlayFromIntent
-import com.gitlab.mudlej.MjPdfReader.core.ui.tintIconsForChrome
+import com.gitlab.mudlej.MjPdfReader.core.ui.showOptionalIcons
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityUserNotesBinding
 import com.gitlab.mudlej.MjPdfReader.pdf.ExtractorScreen
 import com.gitlab.mudlej.MjPdfReader.pdf.PDF
 import com.gitlab.mudlej.MjPdfReader.pdf.PdfExtractor
 import com.gitlab.mudlej.MjPdfReader.pdf.SweptHighlight
 import com.gitlab.mudlej.MjPdfReader.pdf.sweepPageHighlights
+import com.gitlab.mudlej.MjPdfReader.pdf.sweepPageNotes
+import com.gitlab.mudlej.MjPdfReader.ui.lists.ListStateView
 import com.gitlab.mudlej.MjPdfReader.ui.tableofcontents.TableOfContentsPathResolver
 import com.google.android.material.snackbar.Snackbar
 import com.shockwave.pdfium.PdfDocument
@@ -41,6 +46,7 @@ import java.time.LocalDateTime
 class UserNotesActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityUserNotesBinding
+    private lateinit var listState: ListStateView
     private lateinit var pdfExtractor: PdfExtractor
     private val extractorScreen = ExtractorScreen(this)
     private val noteAdapter = UserNoteAdapter(::onNoteClicked, notesMode = true)
@@ -63,6 +69,9 @@ class UserNotesActivity : AppCompatActivity() {
         applyIncognitoOverlayFromIntent()
         binding = ActivityUserNotesBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        listState = ListStateView(binding.listState)
+        listState.showLoading()
+        DebugRootDescription.attachLayoutDirection(binding.root)
         setupScreenChrome()
         title = getString(R.string.user_notes_title)
 
@@ -115,6 +124,7 @@ class UserNotesActivity : AppCompatActivity() {
             for (pageIndex in 0 until pageCount) {
                 yield()
                 collected.addAll(sweepPageHighlights(pdfExtractor, pageIndex).filter { it.note.isNotBlank() })
+                collected.addAll(sweepPageNotes(pdfExtractor, pageIndex).filter { it.note.isNotBlank() })
                 scannedPageLiveData.postValue(pageIndex + 1)
 
                 val isBatchBoundary = pageIndex % SCAN_BATCH_PAGES == 0 || pageIndex == pageCount - 1
@@ -123,7 +133,6 @@ class UserNotesActivity : AppCompatActivity() {
                     val snapshot = collected.toList()
                     withContext(Dispatchers.Main) {
                         notes = snapshot
-                        binding.message.visibility = View.GONE
                         refreshDisplayedNotes()
                         refreshMenu()
                     }
@@ -135,28 +144,27 @@ class UserNotesActivity : AppCompatActivity() {
                 binding.scanProgressBar.visibility = View.GONE
                 refreshDisplayedNotes()
                 refreshMenu()
-                binding.message.text = getString(R.string.no_user_notes)
-                binding.message.visibility = if (notes.isEmpty()) View.VISIBLE else View.GONE
             }
         }
     }
 
     private fun refreshDisplayedNotes(): Int {
-        var displayed = if (query.isBlank()) {
-            notes
-        } else {
-            notes.filter {
-                it.note.contains(query, true) || it.quotedText.contains(query, true)
-            }
-        }
+        var displayed = filterAnnotations(notes, query, null)
         if (sortByDate) {
-            displayed = displayed.sortedWith(
-                compareBy<SweptHighlight> { it.creationDate == null }
-                    .thenByDescending { it.creationDate ?: "" }
-            )
+            displayed = displayed.sortedWith(annotationComparator)
         }
         noteAdapter.submitList(displayed)
+        showListState(displayed.isEmpty())
         return displayed.size
+    }
+
+    private fun showListState(nothingDisplayed: Boolean) {
+        when {
+            !nothingDisplayed -> listState.hide()
+            binding.scanProgressBar.visibility == View.VISIBLE -> listState.showLoading()
+            notes.isEmpty() -> listState.showEmpty(R.drawable.ic_comment, R.string.no_user_notes)
+            else -> listState.showNoResults()
+        }
     }
 
     private fun refreshMenu() {
@@ -171,7 +179,7 @@ class UserNotesActivity : AppCompatActivity() {
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.annotation_list_menu, menu)
-        menu.tintIconsForChrome(this)
+        menu.showOptionalIcons(this)
         actionBarMenu = menu
         refreshMenu()
         return true
@@ -201,7 +209,9 @@ class UserNotesActivity : AppCompatActivity() {
                 item.isChecked = sortByDate
                 refreshDisplayedNotes()
             }
-            R.id.export_list -> exportLauncher.launch(exportFileName())
+            R.id.export_list -> exportLauncher.launchPicker(exportFileName()) {
+                AppSnackbar.make(binding.root, R.string.toast_pick_file_error, Snackbar.LENGTH_LONG).show()
+            }
             else -> return super.onOptionsItemSelected(item)
         }
         return true
@@ -213,6 +223,7 @@ class UserNotesActivity : AppCompatActivity() {
         resultIntent.putExtra(PDF.chosenHighlightGroupKey, item.groupKey)
         resultIntent.putExtra(PDF.chosenHighlightAnnotationIndexKey, item.annotationIndex)
         item.bounds?.let { resultIntent.putExtra(PDF.chosenHighlightBoundsKey, it) }
+        resultIntent.putExtra(PDF.chosenPageNoteKey, item.pageNote)
         setResult(PDF.TABLE_OF_CONTENTS_RESULT_OK, resultIntent)
         finish()
     }
@@ -228,36 +239,24 @@ class UserNotesActivity : AppCompatActivity() {
     }
 
     private fun buildExportText(): String {
-        val builder = StringBuilder()
-        builder.appendLine(documentTitle())
-        documentMeta?.author?.takeIf { it.isNotBlank() }?.let {
-            builder.appendLine(getString(R.string.export_by_author, it))
-        }
-        builder.appendLine(
-            getString(R.string.export_notes_line, notes.size, LocalDateTime.now().format(appDateTimeFormatter))
+        return buildAnnotationExport(
+            documentTitle(),
+            documentMeta?.author,
+            notes,
+            noteAdapter.tableOfContentsPathResolver::resolve,
+            AnnotationExportLabels(
+                author = { getString(R.string.export_by_author, it) },
+                summary = { getString(R.string.export_notes_line, it, localizeDate(LocalDateTime.now().format(appDateTimeFormatter), resources.configuration)) },
+                page = { getString(R.string.bookmark_page_label, it) },
+                date = { date -> convertDateString(date)?.let { localizeDate(it, resources.configuration) } },
+                quote = getString(R.string.export_quote_label),
+                note = getString(R.string.note),
+                sectionStart = { getString(R.string.export_section_start, it) },
+                sectionEnd = { getString(R.string.export_section_end, it) },
+            ),
+            sortByDate = sortByDate,
+            includeBlankNotes = true,
         )
-
-        val exported = if (sortByDate) {
-            notes.sortedWith(
-                compareBy<SweptHighlight> { it.creationDate == null }
-                    .thenByDescending { it.creationDate ?: "" }
-            )
-        } else {
-            notes
-        }
-        for (item in exported) {
-            builder.appendLine()
-            builder.appendLine(EXPORT_SEPARATOR)
-            val infoParts = mutableListOf(getString(R.string.bookmark_page_label, item.pageIndex + 1))
-            noteAdapter.tableOfContentsPathResolver.resolve(item.pageIndex)?.let(infoParts::add)
-            convertDateString(item.creationDate)?.let(infoParts::add)
-            builder.appendLine(infoParts.joinToString(" | "))
-            if (item.quotedText.isNotBlank()) {
-                builder.appendLine("${getString(R.string.export_quote_label)}: “${item.quotedText.trim()}”")
-            }
-            builder.appendLine("${getString(R.string.note)}: ${item.note}")
-        }
-        return builder.toString()
     }
 
     private fun exportNotes(destinationUri: Uri) {
@@ -279,6 +278,5 @@ class UserNotesActivity : AppCompatActivity() {
 
     companion object {
         private const val SCAN_BATCH_PAGES = 50
-        private const val EXPORT_SEPARATOR = "----------------------------------------"
     }
 }

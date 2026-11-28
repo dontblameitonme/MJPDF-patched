@@ -5,8 +5,8 @@ package com.gitlab.mudlej.MjPdfReader.ui.reader
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.widget.Toast
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.net.Uri
@@ -23,7 +23,9 @@ import com.github.barteksc.pdfviewer.PDFView.Configurator
 import com.github.barteksc.pdfviewer.listener.OnTextSelectionChangeListener
 import com.github.barteksc.pdfviewer.scroll.DefaultScrollHandle
 import com.github.barteksc.pdfviewer.scroll.ScrollHandle
+import com.gitlab.mudlej.MjPdfReader.BuildConfig
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.debug.DebugRootDescription
 import com.gitlab.mudlej.MjPdfReader.pdf.PDF
 import com.gitlab.mudlej.MjPdfReader.pdf.grantPdfReadAccess
 import com.gitlab.mudlej.MjPdfReader.data.HistoryPolicy
@@ -35,12 +37,17 @@ import com.gitlab.mudlej.MjPdfReader.data.translation.TranslationSettings
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityMainBinding
 import com.gitlab.mudlej.MjPdfReader.data.PdfRepository
 import com.gitlab.mudlej.MjPdfReader.data.AppDatabase
+import com.gitlab.mudlej.MjPdfReader.data.getDualPageStep
 import com.gitlab.mudlej.MjPdfReader.data.resolveReadingLayout
+import com.gitlab.mudlej.MjPdfReader.data.setDualPageStep
 import com.gitlab.mudlej.MjPdfReader.ui.about.AboutActivity
 import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.ConfigurableActionResolver
 import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.FullScreenButtonController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.PageTextCopier
+import com.gitlab.mudlej.MjPdfReader.ui.homescreen.HomeScreenPin
+import com.gitlab.mudlej.MjPdfReader.ui.homescreen.HomeScreenPinner
 import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.PrintController
+import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.SaveCopyController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.ReaderMenu
 import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.ScreenshotController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.ShortcutBarController
@@ -48,7 +55,9 @@ import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.ToolbarActionController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.AnnotationController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.AnnotationSaveController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.FormFieldController
+import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.HighlightPalette
 import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.InlineAnnotationActionController
+import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.NoteController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.SignatureController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.controls.AutoScrollManager
 import com.gitlab.mudlej.MjPdfReader.ui.reader.controls.AutoScrollSpeedStore
@@ -62,35 +71,38 @@ import com.gitlab.mudlej.MjPdfReader.ui.reader.controls.readingdirection.Reading
 import com.gitlab.mudlej.MjPdfReader.ui.reader.controls.readingdirection.ReadingDirectionResolver
 import com.gitlab.mudlej.MjPdfReader.ui.reader.input.EdgeTapPager
 import com.gitlab.mudlej.MjPdfReader.ui.reader.input.MousePager
+import com.gitlab.mudlej.MjPdfReader.ui.reader.input.PageKeyPager
 import com.gitlab.mudlej.MjPdfReader.ui.reader.input.TapDispatcher
 import com.gitlab.mudlej.MjPdfReader.ui.reader.input.VolumeKeyPager
 import com.gitlab.mudlej.MjPdfReader.ui.reader.load.DocumentListener
 import com.gitlab.mudlej.MjPdfReader.ui.reader.load.DocumentLoadedEvent
 import com.gitlab.mudlej.MjPdfReader.ui.reader.load.DocumentLoader
 import com.gitlab.mudlej.MjPdfReader.ui.reader.load.OnlinePdfController
+import com.gitlab.mudlej.MjPdfReader.ui.reader.navigation.NavigationHistorySnackbar
 import com.gitlab.mudlej.MjPdfReader.ui.reader.navigation.ReaderHistoryManager
 import com.gitlab.mudlej.MjPdfReader.ui.reader.navigation.ReaderNavigationController
 import com.gitlab.mudlej.MjPdfReader.ui.reader.navigation.UserBookmarkController
+import com.gitlab.mudlej.MjPdfReader.ui.settings.PageBackgroundPreferenceDialog
 import com.gitlab.mudlej.MjPdfReader.ui.settings.SettingsActivity
 import com.gitlab.mudlej.MjPdfReader.ui.gotopage.showGoToPageDialog
 import com.gitlab.mudlej.MjPdfReader.ui.text_mode.TextModeActivity
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
+import com.gitlab.mudlej.MjPdfReader.core.ui.launchPicker
+import com.gitlab.mudlej.MjPdfReader.core.ui.toast
+import com.gitlab.mudlej.MjPdfReader.core.ui.confirmDialog
 import com.gitlab.mudlej.MjPdfReader.core.io.PersistedGrantKeeper
-import com.gitlab.mudlej.MjPdfReader.core.io.UriCanonicalizer
-import com.gitlab.mudlej.MjPdfReader.core.io.DocumentIdentity
 import com.gitlab.mudlej.MjPdfReader.core.io.navIntent
 import com.gitlab.mudlej.MjPdfReader.data.entity.PdfRecord
 import com.gitlab.mudlej.MjPdfReader.ui.home.HomeActivity
 import com.gitlab.mudlej.MjPdfReader.ui.reader.load.TemporaryCopyImporter
+import com.gitlab.mudlej.MjPdfReader.ui.reader.load.DocumentRelocator
 import com.gitlab.mudlej.MjPdfReader.core.PermissionManager
+import com.gitlab.mudlej.MjPdfReader.ui.reader.load.CopyConsentChoice
+import com.gitlab.mudlej.MjPdfReader.ui.reader.load.rememberedMode
 import com.gitlab.mudlej.MjPdfReader.ui.reader.load.CopyConsentRequest
 import com.gitlab.mudlej.MjPdfReader.ui.reader.load.CopyConsentDialog
-import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.text.InputType
-import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.TextView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
@@ -153,18 +165,9 @@ class ReaderComposition(
                 activity.displayFromUri(pickedUri, savePassword = true)
                 return@launch
             }
-            val identities = DocumentIdentity.of(activity, pickedUri)
-            if (identities != null && identities.matches(record.hash)) {
-                val pickedHash = pdfRepository.resolveIdentity(identities)
-                if (!vm.incognito) {
-                    PersistedGrantKeeper.takeReadGrant(activity, pickedUri)
-                }
-                val canonicalFile = withContext(Dispatchers.IO) { UriCanonicalizer.canonicalize(activity, pickedUri) }
-                val durableUri = canonicalFile?.let(Uri::fromFile) ?: pickedUri
-                if (historyPolicy.canRecord()) {
-                    pdfRepository.updateRecordIdentity(pickedHash, durableUri, record.fileName, record.lastOpened)
-                }
-                activity.displayFromUri(durableUri)
+            val relocated = documentRelocator.relocateToPicked(record, pickedUri, keepGrant = !vm.incognito)
+            if (relocated != null) {
+                activity.displayFromUri(relocated.uri)
             } else {
                 showRelocateMismatchDialog(pickedUri)
             }
@@ -184,6 +187,9 @@ class ReaderComposition(
         vm.alwaysHideMarginsAtSettingsOpen = null
         val alwaysHideMargins = pref.getAlwaysHideMargins()
         if (baseline != null && alwaysHideMargins != baseline) {
+            if (!alwaysHideMargins) {
+                cropMarginsController.abandonActiveDetection()
+            }
             setCropMarginsEnabled(alwaysHideMargins)
         }
         activity.displayFromUri(doc.uri)
@@ -203,6 +209,10 @@ class ReaderComposition(
         } else {
             annotationSaveController.clearPendingRequests()
         }
+    }
+
+    private val saveCopyLauncher: ActivityResultLauncher<Intent> = activity.registerForActivityResult(StartActivityForResult()) { result ->
+        saveCopyController.handleDestination(result.data?.data?.takeIf { result.resultCode == Activity.RESULT_OK })
     }
 
     private val tableOfContentsLauncher: ActivityResultLauncher<Intent> = activity.registerForActivityResult(StartActivityForResult()) { result ->
@@ -252,16 +262,18 @@ class ReaderComposition(
 
     val pdfRepository: PdfRepository = PdfRepository(AppDatabase.getInstance(activity.applicationContext))
     val historyPolicy: HistoryPolicy = HistoryPolicy(pref) { vm.incognito }
+    private val documentRelocator = DocumentRelocator(activity, pdfRepository, historyPolicy)
     val autoScrollSpeedStore = AutoScrollSpeedStore(doc, pdfRepository, historyPolicy, scope, backgroundSaveScope)
     val autoScrollManager: AutoScrollManager =
         AutoScrollManager(binding, vm, pref, autoScrollSpeedStore::onSpeedChanged)
     val fullScreenOptionsManager: FullScreenOptionsManager =
         FullScreenOptionsManager(binding, vm, pref)
-    val zoomSwipeLockController = ZoomSwipeLockController(binding, ::drawableOf)
+    val zoomSwipeLockController = ZoomSwipeLockController(binding, vm, ::drawableOf, ::refreshActions)
     val brightnessController = BrightnessController(activity, binding, vm)
-    val pdfThemeController = PdfThemeController(activity, binding, pref)
+    val pdfThemeController = PdfThemeController(activity, binding, pref) { vm.isFullScreenToggled }
     val volumeKeyPager = VolumeKeyPager(binding, doc, pref)
     val mousePager = MousePager(binding, doc, pref)
+    val pageKeyPager = PageKeyPager(binding, doc)
     val edgeTapPager = EdgeTapPager(binding, doc, pref)
     val printController = PrintController(activity, binding, doc, scope) { activity.shareFile(doc.uri) }
     val pageTextCopier = PageTextCopier(activity, binding, doc, scope)
@@ -270,10 +282,21 @@ class ReaderComposition(
         binding,
         doc,
         { fullScreenOptionsManager.showAllTemporarilyOrHide() },
-        { uri -> activity.shareFile(uri, asImage = true) },
+        { uri, displayName -> activity.shareImage(uri, displayName) },
     )
 
     val annotationController: AnnotationController = AnnotationController(activity, binding, vm, historyPolicy)
+    val saveCopyController = SaveCopyController(
+        activity,
+        binding,
+        doc,
+        vm,
+        backgroundSaveScope,
+        saveCopyLauncher,
+        hasUnsavedChanges = { annotationController.hasUnsavedAnnotations },
+        commitPendingSignature = { signatureController.commitPendingSignature() },
+        clearSearchHighlight = { readerNavigationController.clearActiveSearchResultHighlight() },
+    )
     val formFieldController = FormFieldController(activity, binding, ::onAnnotationEdit, ::canEditDocument)
     val signatureController: SignatureController = SignatureController(
         activity,
@@ -290,15 +313,25 @@ class ReaderComposition(
         activity,
         scope,
     ) { pref.getDictionaryDefineWords() }
+    private val noteController = NoteController(
+        activity,
+        binding,
+        ::onAnnotationEdit,
+        ::canEditDocument,
+    ) { HighlightPalette.YELLOW.colorValue }
     val inlineAnnotationActionController: InlineAnnotationActionController = InlineAnnotationActionController(
         activity,
         binding,
         { readerNavigationController.clearActiveSearchResultHighlight() },
         ::onAnnotationEdit,
         ::canEditDocument,
+        { documentEditBlock(vm.incognito, annotationController.isSaving) != null },
         ui::updateDirtyUiPosition,
         { pref.getDetectExistingHighlights() },
         { pref.getHighlightColors() },
+        { pref.getUnderlineStyle() },
+        { pref.setUnderlineStyle(it) },
+        { pref.getHighlightAuthor() },
         { doc.getTitle() },
         {
             TranslationSettings(
@@ -306,10 +339,13 @@ class ReaderComposition(
                 TranslationEngine.fromId(pref.getTranslationEngine()),
                 pref.getTranslationCustomUrl(),
                 pref.getTranslationTargetLanguage(),
+                pref.getTranslationApp(),
             )
         },
+        pref::setTranslationApp,
         dictionaryDefinitionController::defineWord,
         ::openSettings,
+        noteController,
     ) { fullScreenOptionsManager.showAllTemporarilyOrHide() }
     val annotationSaveController: AnnotationSaveController = AnnotationSaveController(
         activity,
@@ -327,6 +363,7 @@ class ReaderComposition(
         ui::updateDirtyUi,
         { signatureController.commitPendingSignature() },
         activity::performPostSaveAction,
+        activity::shareFile,
     ) {
         ui.updateTitle()
     }
@@ -352,11 +389,13 @@ class ReaderComposition(
         scope,
         { vm.incognito },
         { saveToDownloadPermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) },
-        { file -> documentLoader.initPdfViewAndLoad(binding.pdfView.fromFile(file)) },
-        { uri -> ui.runAfterDirtyAnnotationPrompt(PostSaveAction.DISPLAY_URI, uri) },
+        { uri, file -> activity.displayDownloadedFile(uri, file) },
+        { uri -> activity.displayFromUri(uri, savePassword = true) },
+        vm::pendingDownloadUrl,
     )
 
     val readerHistory: ReaderHistoryManager = ReaderHistoryManager({ binding.pdfView }, ::onHistoryChanged)
+    private val navigationHistorySnackbar = NavigationHistorySnackbar(binding.root, readerHistory, ::showNavigationHistory)
     val userBookmarkController: UserBookmarkController = UserBookmarkController(
         binding,
         vm,
@@ -386,19 +425,23 @@ class ReaderComposition(
         { intent -> linksLauncher.launch(intent) },
         { intent -> searchLauncher.launch(intent) },
         { intent -> goToPageGridLauncher.launch(intent) },
+        { bottomInWindow -> fullscreenController.onSearchBarTopBottomChanged(bottomInWindow) },
+        inlineAnnotationActionController::showHighlightCard,
+        inlineAnnotationActionController::showNoteCard,
     )
 
     val actionResolver: ConfigurableActionResolver = ConfigurableActionResolver(
         doc::hasFile,
         { resolveReadingLayout(pref).swipeHorizontal },
         { vm.cropMarginsEnabled },
-        pref::getDualPageMode,
+        pref::getDualPageStep,
         { pdfThemeController.effectivePdfDarkTheme() },
         { readerHistory.canGoBack() },
         { readerHistory.canGoForward() },
         { readerHistory.hasTrail() },
         { userBookmarkController.isCurrentPageBookmarked },
         { vm.incognito },
+        { vm.horizontalSwipeLocked },
         createHandlers(),
     )
     val toolbarActionController = ToolbarActionController(
@@ -420,7 +463,8 @@ class ReaderComposition(
         pref,
         actionResolver,
     ) { vm.isFullScreenToggled }
-    val readerMenu: ReaderMenu = ReaderMenu(activity, actionResolver, doc::hasFile, ::toggleSecondBar)
+    val readerMenu: ReaderMenu =
+        ReaderMenu(activity, actionResolver, doc::hasFile, pref, navigationHistorySnackbar, ::toggleSecondBar)
     val fullscreenController: FullscreenController = FullscreenController(
         activity,
         binding,
@@ -430,13 +474,18 @@ class ReaderComposition(
         autoScrollManager,
         zoomSwipeLockController,
         brightnessController,
-    ) { shortcutBarController.updateVisibility() }
+        updateShortcutBarVisibility = { shortcutBarController.updateVisibility() },
+        applyPageCorners = { pdfThemeController.applyPageCorners() },
+        lockOrientation = activity::lockOrientation,
+        setAsideJumpBackPopups = readerNavigationController::setAsideJumpBackPopups,
+    )
 
 
     val tapDispatcher = TapDispatcher(listOf(
         { event -> inlineAnnotationActionController.handleImmediatePdfTap(event) },
         { event -> formFieldController.handlePdfTap(event) },
         { event -> binding.pdfView.performLinkTap(event.x, event.y) },
+        { event -> inlineAnnotationActionController.handleNoteTap(event, editableOnly = false) },
         { event -> edgeTapPager.handleTap(event) },
         { _ ->
             inlineAnnotationActionController.handleEmptyTap()
@@ -473,10 +522,16 @@ class ReaderComposition(
         pref,
         { doc.uri to doc.name },
         backgroundSaveScope,
-        { fileHash, messageRes ->
+        { fileHash, messageRes, offerAccess ->
             binding.root.post {
                 if (!activity.isFinishing && !activity.isDestroyed && doc.fileHash == fileHash) {
-                    AppSnackbar.make(binding.root, messageRes, Snackbar.LENGTH_SHORT).show()
+                    val duration = if (offerAccess) Snackbar.LENGTH_LONG else Snackbar.LENGTH_SHORT
+                    AppSnackbar.make(binding.root, messageRes, duration).apply {
+                        if (offerAccess) {
+                            setTextMaxLines(4)
+                            setAction(R.string.shared_copy_allow_access) { readerPermissionManager.requestFullAccess() }
+                        }
+                    }.show()
                 }
             }
         },
@@ -484,6 +539,8 @@ class ReaderComposition(
     )
 
     private val readerPermissionManager = PermissionManager(activity)
+
+    private val homeScreenPinner = HomeScreenPinner(activity, readerPermissionManager, scope, binding.root)
 
     private fun showCopyConsent(request: CopyConsentRequest) {
         binding.root.post {
@@ -494,10 +551,14 @@ class ReaderComposition(
                 activity,
                 request,
                 onGrantAccess = { readerPermissionManager.requestFullAccess() },
-                onCopy = {
+                onCopy = { remember ->
+                    rememberedMode(CopyConsentChoice.COPY, remember)?.let(pref::setSharedCopyMode)
                     backgroundSaveScope.launch {
                         temporaryCopyImporter.performCopy(request.fileHash, request.uri, request.name)
                     }
+                },
+                onJustRead = { remember ->
+                    rememberedMode(CopyConsentChoice.JUST_READ, remember)?.let(pref::setSharedCopyMode)
                 },
             )
         }
@@ -517,6 +578,7 @@ class ReaderComposition(
 
     fun onActivityDestroyed() {
         readerNavigationController.onActivityDestroyed()
+        saveCopyController.onActivityDestroyed()
         if (activity.isFinishing) {
             vm.onSaveComplete = null
         }
@@ -530,6 +592,7 @@ class ReaderComposition(
             .linkHandler(readerNavigationController.createLinkHandler())
             .scrollHandle(createScrollHandle())
             .nightMode(pdfThemeController.effectivePdfDarkTheme())
+            .keepImageColorsInNightMode(pref.getKeepImageColorsInDarkTheme())
             .onTextSelectionChange(object : OnTextSelectionChangeListener {
                 override fun onTextSelectionChanged(viewBounds: RectF?, pageIndex: Int) {
                     inlineAnnotationActionController.showSelectionActions(viewBounds)
@@ -543,7 +606,9 @@ class ReaderComposition(
 
     @SuppressLint("ClickableViewAccessibility")
     private fun createScrollHandle(): ScrollHandle {
-        val handle = DefaultScrollHandle(activity, false, pref.getShowScrollHandlePageCount())
+        val handle = DefaultScrollHandle(
+            activity, false, pref.getShowScrollHandlePageCount(), pref.getScrollHandlePageSteps(),
+        )
         val fullScreenTouchListener = fullScreenOptionsManager.getOnTouchListener()
         handle.setOnTouchListener { view, motionEvent ->
             autoScrollManager.handleUserInteraction(motionEvent)
@@ -573,7 +638,11 @@ class ReaderComposition(
         })
         documentLoader.subscribe(object : DocumentListener {
             override fun onDocumentLoaded(event: DocumentLoadedEvent) {
-                referenceFitZoom = binding.pdfView.getZoom().coerceAtLeast(0.0001f)
+                referenceFitZoom = if (event.applyDocumentLoadDefaults) {
+                    binding.pdfView.getZoom().coerceAtLeast(0.0001f)
+                } else {
+                    1f
+                }
                 if (event.applyDocumentLoadDefaults) {
                     val defaultZoom = pref.getDefaultZoom()
                     if (defaultZoom > 0 && defaultZoom != DEFAULT_ZOOM_FIT_PERCENT) {
@@ -600,6 +669,7 @@ class ReaderComposition(
                 }
                 fullScreenButtonController.configure()
                 fullscreenController.reapplyStateAfterLoad()
+                zoomSwipeLockController.reapply()
                 autoScrollManager.setSpeed(doc.autoScrollSpeed ?: pref.getScrollSpeed())
                 if (event.pageCount == 1) {
                     fullScreenOptionsManager.permanentlyHidePageHandle()
@@ -663,6 +733,9 @@ class ReaderComposition(
     fun wireViews() {
         binding.pdfView.setPreviewTagSource(annotationController.previewTagSource)
         binding.pdfView.setOnStampPlacementDiscardListener { signatureController.cancelPlacement() }
+        binding.pdfView.setOnNoteFrameChangeListener { note, rect ->
+            inlineAnnotationActionController.onNoteFrameChanged(note, rect)
+        }
         binding.exitFullScreenButton.setOnClickListener { fullscreenController.exitFullscreen() }
         autoScrollManager.setup()
         brightnessController.attachSeekbarListener()
@@ -678,6 +751,12 @@ class ReaderComposition(
             pickFileButton.setOnClickListener { pickFile() }
             pdfView.setOnZoomChangeListener { updateZoomIndicator() }
             discardAnnotationsFab.setOnClickListener { activity.confirmDiscardAnnotations() }
+        }
+        activity.supportFragmentManager.setFragmentResultListener(
+            PageBackgroundPreferenceDialog.RESULT_KEY,
+            activity,
+        ) { _, _ ->
+            pdfThemeController.configureTheme()
         }
         fullScreenButtonController.configure()
         showPendingIncognitoNotice()
@@ -711,6 +790,7 @@ class ReaderComposition(
             binding.secondBarScrollView.visibility = View.GONE
         }
         inlineAnnotationActionController.rebuildHighlightSwatches()
+        readerNavigationController.dismissJumpBackPopupsIfDisabled()
     }
 
     fun refreshActions() {
@@ -777,6 +857,7 @@ class ReaderComposition(
             extractText = { pageTextCopier.copyPageText() },
             textMode = ::navToTextMode,
             share = { activity.shareFile(doc.uri) },
+            saveCopy = ::saveCopy,
             settings = ::openSettings,
             fileMetadata = activity::showFileMetadata,
             about = { activity.startActivity(navIntent(activity, AboutActivity::class.java)) },
@@ -787,7 +868,9 @@ class ReaderComposition(
             userHighlights = ::showUserHighlights,
             linksInFile = { readerNavigationController.showLinks() },
             print = ::printFile,
+            addToHomeScreen = ::addToHomeScreen,
             addSignature = { signatureController.showSignatureDialog() },
+            addNote = { inlineAnnotationActionController.startAddNote() },
             toggleIncognito = ::toggleIncognito,
             pageBackgroundColor = ::showPageBackgroundColorDialog,
         )
@@ -797,7 +880,7 @@ class ReaderComposition(
         if (!doc.hasFile()) {
             return
         }
-        pref.setDualPageMode(!pref.getDualPageMode())
+        pref.setDualPageStep(pref.getDualPageStep().next())
         vm.captureViewStateForSave(binding.pdfView.captureViewState())
         refreshActions()
         activity.displayFromUri(doc.uri)
@@ -806,6 +889,7 @@ class ReaderComposition(
     private fun toggleIncognito() {
         vm.incognito = !vm.incognito
         vm.pendingIncognitoNotice = vm.incognito
+        annotationController.discardUnrecoverableDirtyState()
         activity.recreate()
     }
 
@@ -855,12 +939,9 @@ class ReaderComposition(
                 return@launch
             }
             if (scannedFile != null) {
-                val healedUri = Uri.fromFile(scannedFile)
-                if (historyPolicy.canRecord()) {
-                    pdfRepository.updateRecordIdentity(record.hash, healedUri, record.fileName, record.lastOpened)
-                }
+                val healed = documentRelocator.relocateToScanned(record, scannedFile)
                 AppSnackbar.make(binding.root, R.string.home_relocate_found, Snackbar.LENGTH_SHORT).show()
-                activity.displayFromUri(healedUri)
+                activity.displayFromUri(healed.uri)
                 return@launch
             }
             showRelocateDialog(record)
@@ -873,7 +954,7 @@ class ReaderComposition(
             .setMessage(activity.getString(R.string.home_relocate_message, record.fileName))
             .setPositiveButton(R.string.home_relocate_action) { _, _ ->
                 vm.pendingRelocate = PendingRelocate(record.hash)
-                relocatePickerLauncher.launch(arrayOf(PDF.FILE_TYPE))
+                launchRelocatePicker()
             }
             .setNegativeButton(R.string.cancel) { _, _ -> exitAfterFailedRecovery() }
             .setOnCancelListener { exitAfterFailedRecovery() }
@@ -886,7 +967,7 @@ class ReaderComposition(
             .setMessage(R.string.stale_shared_message)
             .setPositiveButton(R.string.stale_shared_locate) { _, _ ->
                 vm.pendingRelocate = PendingRelocate(null)
-                relocatePickerLauncher.launch(arrayOf(PDF.FILE_TYPE))
+                launchRelocatePicker()
             }
             .setNegativeButton(R.string.cancel) { _, _ -> exitAfterFailedRecovery() }
             .setOnCancelListener { exitAfterFailedRecovery() }
@@ -911,13 +992,21 @@ class ReaderComposition(
             .show()
     }
 
-    private fun exitAfterFailedRecovery() {
+    private fun launchRelocatePicker() {
+        relocatePickerLauncher.launchPicker(arrayOf(PDF.FILE_TYPE)) {
+            vm.pendingRelocate = null
+            toast(activity, R.string.toast_pick_file_error, Toast.LENGTH_LONG)
+            exitAfterFailedRecovery(pickerAvailable = false)
+        }
+    }
+
+    private fun exitAfterFailedRecovery(pickerAvailable: Boolean = true) {
         if (activity.intent.getBooleanExtra(HomeActivity.EXTRA_FROM_HOME, false) && !pref.getHomeDisabled()) {
             activity.startActivity(Intent(activity, HomeActivity::class.java))
             activity.finish()
         } else if (activity.intent.data != null) {
             activity.finish()
-        } else {
+        } else if (pickerAvailable) {
             pickFile()
         }
     }
@@ -935,18 +1024,27 @@ class ReaderComposition(
     }
 
     private fun launchPdfPicker() {
-        try {
-            pdfPickerLauncher.launch(arrayOf(PDF.FILE_TYPE))
-        } catch (e: ActivityNotFoundException) {
+        pdfPickerLauncher.launchPicker(arrayOf(PDF.FILE_TYPE)) {
             AppSnackbar.make(binding.root, R.string.toast_pick_file_error, Snackbar.LENGTH_LONG).show()
         }
     }
 
     private fun canEditDocument(): Boolean {
-        if (!annotationController.isSaving) {
-            return true
+        when (documentEditBlock(vm.incognito, annotationController.isSaving)) {
+            null -> return true
+            DocumentEditBlock.INCOGNITO -> confirmDialog(
+                activity,
+                R.string.bookmark_incognito_blocked_title,
+                activity.getString(R.string.edit_incognito_blocked_message),
+                R.string.incognito_exit,
+                onConfirm = ::toggleIncognito,
+            )
+            DocumentEditBlock.SAVING -> AppSnackbar.make(
+                binding.root,
+                R.string.annotation_edit_blocked_while_saving,
+                Snackbar.LENGTH_SHORT,
+            ).show()
         }
-        AppSnackbar.make(binding.root, R.string.annotation_edit_blocked_while_saving, Snackbar.LENGTH_SHORT).show()
         return false
     }
 
@@ -956,11 +1054,22 @@ class ReaderComposition(
     }
 
     private fun onHistoryChanged() {
+        publishDebugHistory()
+        navigationHistorySnackbar.refresh()
         val navState = readerHistory.canGoBack() to readerHistory.canGoForward()
         if (navState != historyNavState) {
             historyNavState = navState
             refreshActions()
         }
+    }
+
+    fun publishDebugHistory() {
+        if (!BuildConfig.DEBUG) {
+            return
+        }
+        val back = readerHistory.backEntries().joinToString(",") { it.pageIndex.toString() }
+        val forward = readerHistory.forwardEntries().joinToString(",") { it.pageIndex.toString() }
+        DebugRootDescription.put(binding.root, "hist", "back=$back;forward=$forward")
     }
 
     private fun toggleSecondBar() {
@@ -1014,6 +1123,21 @@ class ReaderComposition(
         activity.runAfterAnnotationSaveGate(PostSaveAction.SHOW_USER_HIGHLIGHTS)
     }
 
+    private fun addToHomeScreen() {
+        if (!ui.checkHasFile()) {
+            return
+        }
+        val uri = doc.uri ?: return
+        homeScreenPinner.pin(HomeScreenPin(uri, doc.fileHash, doc.getTitle()))
+    }
+
+    private fun saveCopy() {
+        if (!ui.checkHasFile()) {
+            return
+        }
+        saveCopyController.pickDestination()
+    }
+
     private fun printFile() {
         if (!ui.checkHasFile()) {
             return
@@ -1053,7 +1177,6 @@ class ReaderComposition(
     private fun goToPage() {
         showGoToPageDialog(
             activity,
-            binding.root,
             doc.pageNumber,
             doc.length,
             doc.uri,
@@ -1093,11 +1216,14 @@ class ReaderComposition(
     }
 
     private fun applyZoomPercent(percent: Int) {
-        binding.pdfView.zoomWithAnimation(referenceFitZoom * percent / DEFAULT_ZOOM_FIT_PERCENT)
+        val targetZoom = (referenceFitZoom * percent / DEFAULT_ZOOM_FIT_PERCENT)
+            .coerceIn(binding.pdfView.minZoom, binding.pdfView.maxZoom)
+        binding.pdfView.zoomWithAnimation(targetZoom)
     }
 
     private fun showZoomDialog() {
-        val inputLayout = activity.layoutInflater.inflate(R.layout.input_layout, null) as TextInputLayout
+        val fieldWrapper = activity.layoutInflater.inflate(R.layout.settings_dialog_text_field, null)
+        val inputLayout = fieldWrapper.findViewById<TextInputLayout>(R.id.settingsTextFieldLayout)
         inputLayout.hint = activity.getString(R.string.set_zoom_message)
         inputLayout.setStartIconDrawable(R.drawable.ic_zoom_out)
         val editText = inputLayout.editText ?: return
@@ -1131,7 +1257,7 @@ class ReaderComposition(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(12), dp(24), dp(4))
             addView(
-                inputLayout,
+                fieldWrapper,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1161,101 +1287,14 @@ class ReaderComposition(
     }
 
     // ----------------------------------------------------------------
-    // Page background color
+    // Page background color (reuses upstream PageBackgroundPreferenceDialog)
     // ----------------------------------------------------------------
 
     private fun showPageBackgroundColorDialog() {
-        val inputLayout = activity.layoutInflater.inflate(R.layout.input_layout, null) as TextInputLayout
-        inputLayout.hint = activity.getString(R.string.page_background_color_hint)
-        inputLayout.setStartIconDrawable(R.drawable.ic_color_palate)
-        val editText = inputLayout.editText ?: return
-        editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-        editText.setSingleLine(true)
-        val current = pref.getPageBackgroundColor()
-        editText.setText(
-            if (current == null) {
-                ""
-            } else {
-                String.format("#%06X", 0xFFFFFF and current)
-            },
-        )
-
-        val swatch = View(activity).apply {
-            val size = dp(44)
-            layoutParams = LinearLayout.LayoutParams(size, size).apply { setMargins(0, 0, dp(16), 0) }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(8).toFloat()
-                setColor(current ?: Color.LTGRAY)
-            }
+        val manager = activity.supportFragmentManager
+        if (manager.findFragmentByTag(PageBackgroundPreferenceDialog.TAG) == null) {
+            PageBackgroundPreferenceDialog().showNow(manager, PageBackgroundPreferenceDialog.TAG)
         }
-
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = android.view.Gravity.CENTER_VERTICAL
-            addView(swatch)
-            addView(
-                inputLayout,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-        }
-        val container = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(16), dp(24), dp(4))
-            addView(row)
-        }
-
-        editText.addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val color = parseHexColor(s?.toString().orEmpty())
-                if (color != null) {
-                    inputLayout.error = null
-                    (swatch.background as? GradientDrawable)?.setColor(color)
-                }
-            }
-            override fun afterTextChanged(s: android.text.Editable?) = Unit
-        })
-
-        val dialog = MaterialAlertDialogBuilder(activity)
-            .setTitle(R.string.page_background_color)
-            .setMessage(R.string.page_background_color_message)
-            .setView(container)
-            .setPositiveButton(R.string.apply, null)
-            .setNegativeButton(R.string.cancel, null)
-            .setNeutralButton(R.string.page_background_color_reset, null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-                val color = parseHexColor(editText.text.toString())
-                if (color == null) {
-                    inputLayout.error = activity.getString(R.string.page_background_color_invalid)
-                    return@setOnClickListener
-                }
-                applyPageBackgroundColor(color)
-                dialog.dismiss()
-            }
-            dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
-                pref.resetPageBackgroundColor()
-                pdfThemeController.applyPageBackground()
-                dialog.dismiss()
-            }
-        }
-        dialog.show()
-    }
-
-    private fun applyPageBackgroundColor(color: Int) {
-        pref.setPageBackgroundColor(color)
-        binding.pdfView.setBackgroundColor(color)
-    }
-
-    private fun parseHexColor(text: String): Int? {
-        val trimmed = text.trim()
-        if (!trimmed.startsWith("#")) return null
-        return runCatching { Color.parseColor(trimmed) }.getOrNull()
     }
 
     private fun dp(value: Int): Int {
@@ -1269,4 +1308,12 @@ class ReaderComposition(
         private const val MAX_ZOOM_PERCENT = 500
         private val backgroundSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
+}
+
+internal enum class DocumentEditBlock { INCOGNITO, SAVING }
+
+internal fun documentEditBlock(isIncognito: Boolean, isSaving: Boolean): DocumentEditBlock? = when {
+    isIncognito -> DocumentEditBlock.INCOGNITO
+    isSaving -> DocumentEditBlock.SAVING
+    else -> null
 }

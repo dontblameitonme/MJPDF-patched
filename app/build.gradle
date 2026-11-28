@@ -46,6 +46,7 @@ plugins {
 
 android {
     def fdroidAbi = project.findProperty("fdroidAbi")
+    ndkVersion "28.2.13676358"
 
     defaultConfig {
         applicationId "com.gitlab.mudlej.MjPdfReader"
@@ -57,6 +58,9 @@ android {
         multiDexEnabled = true
         vectorDrawables.useSupportLibrary = true
 
+        testInstrumentationRunner "com.gitlab.mudlej.MjPdfReader.suite.MjPdfTestRunner"
+        testInstrumentationRunnerArguments clearPackageData: 'true'
+
         def crashAppId = project.findProperty("AI") ?: ""
         def crashApiKey = project.findProperty("AK") ?: ""
         def crashApiUri = project.findProperty("AU") ?: ""
@@ -66,6 +70,7 @@ android {
     }
 
     buildFeatures {
+        aidl = true
         buildConfig = true
         resValues = true
         viewBinding = true
@@ -82,6 +87,18 @@ android {
             }
         }
     }
+    sourceSets {
+        androidTest.assets.srcDirs = [
+            "$projectDir/src/androidTest/assets",
+            "$projectDir/schemas",
+            "$rootDir/testing/goldens",
+        ]
+    }
+    androidResources {
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:!README.md:!reviews:!tools"
+        localeFilters += ["en", "ar", "cs", "de", "es", "fa", "fr", "hi", "it", "ja", "nl", "pl", "pt-rBR", "ru", "tr", "uk", "zh-rCN", "zh-rTW", "iw", "ur"]
+    }
+
 
     packaging {
         jniLibs {
@@ -91,7 +108,9 @@ android {
 
     splits {
         abi {
-            enable gradle.startParameter.taskNames.any { it.toLowerCase(Locale.ROOT).contains('release') }
+            enable gradle.startParameter.taskNames.any {
+                it.toLowerCase(Locale.ROOT).endsWith('assemblerelease')
+            }
             reset()
             if (fdroidAbi != null) {
                 include fdroidAbi
@@ -117,10 +136,23 @@ android {
                 signingConfig signingConfigs.release
             }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            ndk {
+                debugSymbolLevel 'FULL'
+            }
         }
 
         debug {
             debuggable true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+
+        benchmark {
+            initWith release
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
+            signingConfig signingConfigs.debug
+            matchingFallbacks = ['release']
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
@@ -133,6 +165,8 @@ android {
     namespace = 'com.gitlab.mudlej.MjPdfReader'
     testOptions {
         unitTests.returnDefaultValues = true
+        execution = 'ANDROIDX_TEST_ORCHESTRATOR'
+        animationsDisabled = true
     }
     lint {
         abortOnError = true
@@ -159,6 +193,15 @@ androidComponents {
 
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+tasks.withType(Test).configureEach {
+    inputs.files(fileTree('src/main/res') { include 'values*/*.xml' })
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+        .withPropertyName('valuesResources')
+    ['textModeEval.dumps', 'textModeEval.outlines', 'textModeEval.vectorFigures'].each { name ->
+        if (project.hasProperty(name)) systemProperty name, project.property(name)
+    }
 }
 
 dependencies {
@@ -214,4 +257,24 @@ dependencies {
     }
 
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'com.vaadin.external.google:android-json:0.0.20131108.vaadin1'
+
+    androidTestImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test:core-ktx:1.7.0'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test:rules:1.7.0'
+    androidTestImplementation 'androidx.test.ext:junit-ktx:1.3.0'
+    androidTestImplementation 'androidx.test.espresso:espresso-core:3.7.0'
+    androidTestImplementation 'androidx.test.espresso:espresso-intents:3.7.0'
+    androidTestImplementation 'androidx.test.uiautomator:uiautomator:2.3.0'
+    androidTestImplementation 'androidx.work:work-testing:2.10.1'
+    androidTestImplementation 'androidx.room:room-testing:2.8.4'
+    debugImplementation 'org.jetbrains.kotlinx:kotlinx-serialization-core:1.8.1'
+    debugImplementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1'
+    androidTestImplementation 'org.jetbrains.kotlinx:kotlinx-serialization-core:1.8.1'
+    androidTestImplementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1'
+    androidTestImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    androidTestImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
+
+    androidTestUtil 'androidx.test:orchestrator:1.6.1'
 }

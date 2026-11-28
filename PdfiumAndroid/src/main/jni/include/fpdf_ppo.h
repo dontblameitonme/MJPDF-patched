@@ -1,4 +1,4 @@
-// Copyright 2014 The PDFium Authors
+// Copyright 2014 PDFium Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
@@ -80,8 +80,7 @@ FPDF_ImportNPagesToOne(FPDF_DOCUMENT src_doc,
 // |src_page_index|, for use in |dest_doc|.
 //
 // Returns a handle on success, or NULL on failure. Caller owns the newly
-// created object. The returned handle's lifetime is tied to |dest_doc| and not
-// |src_doc|. It must be closed before |dest_doc|.
+// created object.
 FPDF_EXPORT FPDF_XOBJECT FPDF_CALLCONV
 FPDF_NewXObjectFromPage(FPDF_DOCUMENT dest_doc,
                         FPDF_DOCUMENT src_doc,

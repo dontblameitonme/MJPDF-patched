@@ -4,16 +4,37 @@ package com.gitlab.mudlej.MjPdfReader.pdf
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.gitlab.mudlej.MjPdfReader.BuildConfig
+import com.gitlab.mudlej.MjPdfReader.core.debug.PdfExtractorDebug
 import com.shockwave.pdfium.PdfDocument
 import com.shockwave.pdfium.PdfiumCore
+import java.io.IOException
 
 private const val TAG = "PdfExtractor"
 private const val MAX_METRICS_CHARS = 20_000
+
+class PageTextInputs(
+    val metrics: PageCharMetrics?,
+    val objectRegions: PageObjectRegions?,
+    val metricsComplete: Boolean,
+    val hasObjectRegions: Boolean,
+)
 
 class PdfExtractor(
     private val pdfiumCore: PdfiumCore,
     private val pdfDocument: PdfDocument
 ) {
+
+    private var debugCounted = false
+    @PublishedApi
+    internal val heldPages = HashSet<Int>()
+
+    init {
+        if (BuildConfig.DEBUG) {
+            debugCounted = true
+            PdfExtractorDebug.onExtractorCreated()
+        }
+    }
 
     fun getPageText(pageNumber: Int): String {
         return try {
@@ -26,7 +47,13 @@ class PdfExtractor(
     }
 
     fun getPageTextOrThrow(pageNumber: Int): String {
+        if (BuildConfig.DEBUG && PdfExtractorDebug.consumePageTextFault(pageNumber)) {
+            throw IOException("debug page text fault on page $pageNumber")
+        }
         val index = getIndex(pageNumber) ?: return ""
+        if (BuildConfig.DEBUG) {
+            PdfExtractorDebug.onPageExtraction()
+        }
         var opened = false
 
         pdfiumCore.openPage(pdfDocument, index)
@@ -36,13 +63,48 @@ class PdfExtractor(
         }
         finally {
             if (opened) {
-                pdfiumCore.closePage(pdfDocument, index)
+                releasePage(index)
             }
         }
     }
 
-    fun getPageCharMetrics(pageNumber: Int): PageCharMetrics? {
+    inline fun <T> holdingPage(pageNumber: Int, block: () -> T): T {
+        val index = pageNumber - 1
+        if (index < 0 || !heldPages.add(index)) return block()
+        try {
+            return block()
+        }
+        finally {
+            heldPages.remove(index)
+            closeHeldPage(index)
+        }
+    }
+
+    @PublishedApi
+    internal fun closeHeldPage(index: Int) {
+        try {
+            pdfiumCore.closePage(pdfDocument, index)
+        }
+        catch (throwable: Throwable) {
+            Log.e(TAG, "holdingPage: failed to close page ${index + 1}", throwable)
+        }
+    }
+
+    fun getPageTextInputs(pageNumber: Int, headingTags: Boolean, objectRegions: Boolean): PageTextInputs {
+        return holdingPage(pageNumber) {
+            val regions = if (objectRegions) getPageObjectRegions(pageNumber) else null
+            val metrics = getPageCharMetrics(pageNumber, headingTags)
+            PageTextInputs(metrics, regions, headingTags || metrics == null, objectRegions)
+        }
+    }
+
+    fun getPageCharMetrics(pageNumber: Int): PageCharMetrics? = getPageCharMetrics(pageNumber, true)
+
+    fun getPageCharMetrics(pageNumber: Int, headingTags: Boolean): PageCharMetrics? {
         val index = getIndex(pageNumber) ?: return null
+        if (BuildConfig.DEBUG) {
+            PdfExtractorDebug.onPageExtraction()
+        }
         return try {
             var opened = false
             try {
@@ -56,12 +118,83 @@ class PdfExtractor(
                 if (charCount <= 0 || charCount > MAX_METRICS_CHARS) {
                     return null
                 }
-                val raw = pdfiumCore.textCharMetrics(pdfDocument, index, 0, charCount)
-                val metrics = PageCharMetrics.fromRaw(raw)
-                if (metrics == null && raw.isNotEmpty()) {
-                    Log.e(TAG, "getPageCharMetrics: unexpected metrics size ${raw.size} for $charCount chars on page $pageNumber")
+                val raw = pdfiumCore.textCharMetricsWithFontNames(pdfDocument, index, 0, charCount, headingTags)
+                val metrics = PageCharMetrics.fromRawWithHeadingTags(raw.values, raw.fontNames)
+                if (metrics == null && raw.values.isNotEmpty()) {
+                    Log.e(TAG, "getPageCharMetrics: unexpected metrics size ${raw.values.size} for $charCount chars on page $pageNumber")
                 }
                 metrics
+            }
+            finally {
+                if (opened) {
+                    releasePage(index)
+                }
+            }
+        }
+        catch (throwable: Throwable) {
+            Log.e(TAG, "getPageCharMetrics: failed for page $pageNumber", throwable)
+            null
+        }
+    }
+
+    fun getPageObjectRegions(pageNumber: Int): PageObjectRegions? {
+        val index = getIndex(pageNumber) ?: return null
+        return try {
+            var opened = false
+            try {
+                pdfiumCore.openPage(pdfDocument, index)
+                opened = true
+                val geometry = pdfiumCore.getPageGeometry(pdfDocument, index)
+                val raw = pdfiumCore.getPageObjectRegions(pdfDocument, index)
+                PageObjectRegions.fromPageGeometry(raw.values, geometry, raw.truncated)
+            }
+            finally {
+                if (opened) {
+                    releasePage(index)
+                }
+            }
+        }
+        catch (throwable: Throwable) {
+            Log.e(TAG, "getPageObjectRegions: failed for page $pageNumber", throwable)
+            null
+        }
+    }
+
+    fun renderPageRegion(
+        pageNumber: Int,
+        left: Float,
+        bottom: Float,
+        right: Float,
+        top: Float,
+        widthPx: Int,
+        heightPx: Int,
+    ): Bitmap? {
+        if (!PageObjectRegions.isRenderableSize(widthPx, heightPx) ||
+            !PageObjectRegions.isRenderableRegion(left, bottom, right, top)
+        ) {
+            return null
+        }
+        val index = getIndex(pageNumber) ?: return null
+        var bitmap: Bitmap? = null
+        return try {
+            var opened = false
+            try {
+                pdfiumCore.openPage(pdfDocument, index)
+                opened = true
+                val created = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+                bitmap = created
+                val rendered = pdfiumCore.renderPageRegion(
+                    pdfDocument, created, index,
+                    left.toDouble(), bottom.toDouble(), right.toDouble(), top.toDouble(),
+                )
+                if (rendered) {
+                    created
+                }
+                else {
+                    bitmap = null
+                    created.recycle()
+                    null
+                }
             }
             finally {
                 if (opened) {
@@ -70,7 +203,8 @@ class PdfExtractor(
             }
         }
         catch (throwable: Throwable) {
-            Log.e(TAG, "getPageCharMetrics: failed for page $pageNumber", throwable)
+            bitmap?.recycle()
+            Log.e(TAG, "renderPageRegion: failed for page $pageNumber", throwable)
             null
         }
     }
@@ -121,6 +255,26 @@ class PdfExtractor(
         finally {
             if (opened) {
                 pdfiumCore.closePage(pdfDocument, pageNumber)
+            }
+        }
+    }
+
+    fun getPageNotes(pageIndex: Int): List<PdfDocument.PageNote> {
+        var opened = false
+        try {
+            pdfiumCore.openPage(pdfDocument, pageIndex)
+            opened = true
+        }
+        catch (throwable: Throwable) {
+            Log.e(TAG, "getPageNotes: failed to open page $pageIndex", throwable)
+            return listOf()
+        }
+        return try {
+            pdfiumCore.getPageNotes(pdfDocument, pageIndex)
+        }
+        finally {
+            if (opened) {
+                pdfiumCore.closePage(pdfDocument, pageIndex)
             }
         }
     }
@@ -183,6 +337,16 @@ class PdfExtractor(
             pdfiumCore.closeDocument(pdfDocument)
         } catch (throwable: Throwable) {
             Log.e(TAG, "close: failed to close document", throwable)
+        }
+        if (BuildConfig.DEBUG && debugCounted) {
+            debugCounted = false
+            PdfExtractorDebug.onExtractorClosed()
+        }
+    }
+
+    private fun releasePage(index: Int) {
+        if (index !in heldPages) {
+            pdfiumCore.closePage(pdfDocument, index)
         }
     }
 

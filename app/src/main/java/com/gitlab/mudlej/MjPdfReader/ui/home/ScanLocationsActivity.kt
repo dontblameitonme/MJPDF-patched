@@ -3,6 +3,7 @@
 package com.gitlab.mudlej.MjPdfReader.ui.home
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.view.MenuItem
 import androidx.activity.OnBackPressedCallback
@@ -34,6 +35,9 @@ class ScanLocationsActivity : AppCompatActivity() {
     private lateinit var volumes: List<File>
     private var currentDir: File? = null
     private val selected = linkedSetOf<String>()
+    private val selection = ScanLocationSelection(selected)
+    private lateinit var previousMode: ScanMode
+    private lateinit var previousLocations: Set<String>
     private var currentChildren: List<Pair<String, String>> = emptyList()
 
     private val backCallback = object : OnBackPressedCallback(false) {
@@ -51,8 +55,13 @@ class ScanLocationsActivity : AppCompatActivity() {
 
         volumes = StorageManager().volumeRoots(this)
 
+        previousMode = (savedInstanceState?.getString(EXTRA_PREVIOUS_MODE)
+            ?: intent.getStringExtra(EXTRA_PREVIOUS_MODE))?.let(ScanMode::valueOf) ?: pref.getScanMode()
+        previousLocations = (savedInstanceState?.getStringArrayList(EXTRA_PREVIOUS_LOCATIONS)
+            ?: intent.getStringArrayListExtra(EXTRA_PREVIOUS_LOCATIONS))?.toSet() ?: pref.getScanLocations()
+
         val savedSelection = savedInstanceState?.getStringArrayList(STATE_SELECTED)
-        selected.addAll(savedSelection ?: pref.getScanLocations())
+        selected.addAll(savedSelection ?: previousLocations)
         currentDir = savedInstanceState?.getString(STATE_CURRENT_DIR)?.let(::File)
             ?: volumes.singleOrNull()
 
@@ -70,6 +79,8 @@ class ScanLocationsActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putStringArrayList(STATE_SELECTED, ArrayList(selected))
         outState.putString(STATE_CURRENT_DIR, currentDir?.absolutePath)
+        outState.putString(EXTRA_PREVIOUS_MODE, previousMode.name)
+        outState.putStringArrayList(EXTRA_PREVIOUS_LOCATIONS, ArrayList(previousLocations))
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
@@ -134,8 +145,8 @@ class ScanLocationsActivity : AppCompatActivity() {
             ScanLocationRow(
                 path = path,
                 name = name,
-                checkedState = stateOf(path),
-                checkboxEnabled = selected.none { it != path && path.startsWith("$it${File.separatorChar}") },
+                checkedState = selection.stateOf(path),
+                checkboxEnabled = !selection.isLocked(path) && !isVolumeAndroid(File(path)),
             )
         }
         locationsAdapter.submitList(rows)
@@ -143,39 +154,35 @@ class ScanLocationsActivity : AppCompatActivity() {
 
     private fun listChildren(dir: File): List<File> {
         val atVolumeRoot = isVolumeRoot(dir)
+        val atVolumeAndroid = isVolumeAndroid(dir)
         return dir.listFiles()
             .orEmpty()
             .filter { file ->
                 file.isDirectory
                     && !file.isHidden
-                    && !(atVolumeRoot && (file.name == "Android" || file.name == "data"))
+                    && !(atVolumeRoot && file.name == "data")
+                    && (!atVolumeAndroid || file.name == "media")
             }
             .sortedBy { it.name.lowercase() }
     }
 
-    private fun stateOf(path: String): Int {
-        return when {
-            selected.any { path == it || path.startsWith("$it${File.separatorChar}") } ->
-                MaterialCheckBox.STATE_CHECKED
-            selected.any { it.startsWith("$path${File.separatorChar}") } ->
-                MaterialCheckBox.STATE_INDETERMINATE
-            else -> MaterialCheckBox.STATE_UNCHECKED
-        }
-    }
-
     private fun toggle(path: String) {
-        if (!selected.remove(path)) {
-            selected.removeAll { it.startsWith("$path${File.separatorChar}") }
-            selected.add(path)
-        }
+        selection.toggle(path)
         binding.saveLocationsButton.isEnabled = selected.isNotEmpty()
         renderRows()
     }
 
     private fun save() {
-        pref.setScanLocations(ScanScope.normalize(selected).toSet())
-        pref.setScanMode(ScanMode.SELECTED_LOCATIONS)
-        setResult(Activity.RESULT_OK)
+        val locations = ScanScope.normalize(selected).toSet()
+        if (locations.isEmpty()) return
+        if (shouldPersist(previousMode, previousLocations, selected)) {
+            pref.setScanScope(ScanMode.SELECTED_LOCATIONS, locations)
+            setResult(
+                Activity.RESULT_OK,
+                Intent().putExtra(EXTRA_PREVIOUS_MODE, previousMode.name)
+                    .putStringArrayListExtra(EXTRA_PREVIOUS_LOCATIONS, ArrayList(previousLocations)),
+            )
+        }
         finish()
     }
 
@@ -188,6 +195,10 @@ class ScanLocationsActivity : AppCompatActivity() {
         return volumes.any { it.absolutePath == dir.absolutePath }
     }
 
+    private fun isVolumeAndroid(dir: File): Boolean {
+        return dir.name == "Android" && dir.parentFile?.let(::isVolumeRoot) == true
+    }
+
     private fun volumeLabel(volume: File): String {
         return if (volume.absolutePath == StorageManager.ROOT_DIR) {
             getString(R.string.home_folder_storage)
@@ -196,26 +207,11 @@ class ScanLocationsActivity : AppCompatActivity() {
         }
     }
 
-    private fun crumbsFor(dir: File): List<Crumb> {
-        val volume = volumes.firstOrNull { volume ->
-            dir.absolutePath == volume.absolutePath
-                || dir.absolutePath.startsWith("${volume.absolutePath}${File.separatorChar}")
-        } ?: return emptyList()
-
-        val crumbs = mutableListOf(Crumb(volumeLabel(volume), volume.absolutePath))
-        if (dir.absolutePath == volume.absolutePath) {
-            return crumbs
-        }
-        val relative = dir.absolutePath.removePrefix(volume.absolutePath).trim(File.separatorChar)
-        var current = volume.absolutePath
-        for (segment in relative.split(File.separatorChar)) {
-            current = "$current${File.separatorChar}$segment"
-            crumbs.add(Crumb(segment, current))
-        }
-        return crumbs
-    }
+    private fun crumbsFor(dir: File): List<Crumb> = crumbsFor(volumes, dir, ::volumeLabel)
 
     companion object {
+        const val EXTRA_PREVIOUS_MODE = "scanLocationsPreviousMode"
+        const val EXTRA_PREVIOUS_LOCATIONS = "scanLocationsPreviousLocations"
         private const val STATE_SELECTED = "scanLocationsSelected"
         private const val STATE_CURRENT_DIR = "scanLocationsCurrentDir"
         private const val UP_ROW_PATH = ".."

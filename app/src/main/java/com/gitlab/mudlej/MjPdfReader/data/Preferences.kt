@@ -3,19 +3,23 @@
 package com.gitlab.mudlej.MjPdfReader.data
 
 import android.content.SharedPreferences
-import android.graphics.Color
 import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.HighlightPalette
 import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.ConfigurableAction
 import com.gitlab.mudlej.MjPdfReader.ui.home.HomeGridSize
 import com.gitlab.mudlej.MjPdfReader.ui.home.HomeProgressStyle
+import com.gitlab.mudlej.MjPdfReader.ui.home.HomeSort
 import com.gitlab.mudlej.MjPdfReader.ui.home.HomeSortOrder
 import com.gitlab.mudlej.MjPdfReader.ui.home.HomeTab
 import com.gitlab.mudlej.MjPdfReader.ui.home.HomeTitleEllipsize
+import com.gitlab.mudlej.MjPdfReader.ui.settings.formatHexColor
+import com.gitlab.mudlej.MjPdfReader.ui.settings.parseHexColor
 import com.gitlab.mudlej.MjPdfReader.ui.home.HomeViewMode
+import com.gitlab.mudlej.MjPdfReader.ui.home.LibraryFilter
 import com.gitlab.mudlej.MjPdfReader.ui.home.ListFilter
 import com.gitlab.mudlej.MjPdfReader.ui.home.ScanMode
 import com.gitlab.mudlej.MjPdfReader.ui.text_mode.ReaderFontFamily
 import com.gitlab.mudlej.MjPdfReader.ui.text_mode.ReaderTheme
+import com.shockwave.pdfium.PdfiumCore
 
 class Preferences(private val prefMan: SharedPreferences) {
 
@@ -120,6 +124,10 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val pdfFollowSystemThemeKey = "pdfFollowSystemTheme"
         const val interfaceThemeKey = "interfaceTheme"
         const val pdfPagesThemeKey = "pdfPagesTheme"
+        const val keepImageColorsInDarkThemeKey = "keepImageColorsInDarkTheme"
+        const val pageBackgroundModeKey = "pageBackgroundMode"
+        const val colorThemeKey = "colorTheme"
+        const val pageBackgroundColorKey = "pageBackgroundColor"
         const val enableReloadButtonKey = "enableReloadButton"
         const val primaryButtonActionKey = "primaryButtonAction"
         const val secondaryButtonActionKey = "secondaryButtonAction"
@@ -127,19 +135,26 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val fullScreenOverlayActionOrderKey = "fullScreenOverlayActionOrder"
         const val shortcutBarActionsKey = "shortcutBarActions"
         const val shortcutBarActionOrderKey = "shortcutBarActionOrder"
+        const val readerMenuQuickActionsKey = "readerMenuQuickActions"
+        const val readerMenuQuickActionOrderKey = "readerMenuQuickActionOrder"
         const val screenOnKey = "screenOn"
         const val spaceBetweenPagesKey = "spaceBetweenPages"
+        const val roundedPageCornersKey = "roundedPageCorners"
         const val hideDelayKey = "hideDelay"
         const val partSizeKey = "partSize"
         const val maxZoomKey = "maxZoom"
         const val inlineTextSelectionKey = "inlineTextSelection"
         const val detectExistingHighlightsKey = "detectExistingHighlights"
         const val highlightColorsKey = "highlightColors"
+        const val underlineStyleKey = "underlineStyle"
+        const val customHighlightColorsKey = "customHighlightColors"
+        const val highlightAuthorKey = "highlightAuthor"
         const val searchIgnoreAccentsKey = "searchIgnoreAccents"
         const val searchZoomToResultKey = "searchZoomToResult"
         const val defaultTextModeKey = "defaultTextMode"
         const val turnPageByVolumeButtonsKey = "turnPageByVolumeButtons"
         const val showScrollHandlePageCountKey = "showScrollHandlePageCount"
+        const val scrollHandlePageStepsKey = "scrollHandlePageSteps"
         const val showAppBarPageCountKey = "showAppBarPageCount"
         const val alwaysHideMarginsKey = "alwaysHideMargins"
         const val secondBarEnabledKey = "secondBarEnabled"
@@ -149,13 +164,19 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val fullScreenInfoShowPageNumberKey = "fullScreenInfoShowPageNumber"
         const val fullScreenInfoShowReadingPercentageKey = "fullScreenInfoShowReadingPercentage"
         const val doubleTapToExitEnabledKey = "doubleTapToExitEnabled"
+        const val showJumpBackPopupKey = "showJumpBackPopup"
         const val doubleTapThreeStepZoomKey = "doubleTapThreeStepZoom"
         const val openPdfsInSeparateWindowsKey = "openPdfsInSeparateWindows"
+        const val openFullMenuKey = "openFullMenu"
         const val alwaysOpenAtFirstPageKey = "alwaysOpenAtFirstPage"
         const val autoFullScreenKey = "autoFullScreenSwitch"
-        const val alwaysHorizontalKey = "alwaysHorizontal"
-        const val pageBackgroundColorKey = "pageBackgroundColor"
         const val defaultZoomKey = "defaultZoom"
+        const val rememberFullscreenSettingsKey = "rememberFullscreenSettings"
+        const val savedFullscreenZoomLockKey = "savedFullscreenZoomLock"
+        const val savedFullscreenHorizontalLockKey = "savedFullscreenHorizontalLock"
+        const val savedFullscreenRotationLockKey = "savedFullscreenRotationLock"
+        const val savedFullscreenBrightnessKey = "savedFullscreenBrightness"
+        const val alwaysHorizontalKey = "alwaysHorizontal"
         const val scrollSpeedKey = "scrollSpeed"
         const val listFilterKey = "listFilter"
         const val homeDisabledKey = "homeDisabled"
@@ -168,6 +189,7 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val homeListTitleLinesKey = "homeListTitleLines"
         const val homeGridTitleLinesKey = "homeGridTitleLines"
         const val homeTitleEllipsizeKey = "homeTitleEllipsize"
+        const val tableOfContentsBordersKey = "tableOfContentsBorders"
         const val homeBadgePagesKey = "homeBadgePages"
         const val homeBadgeProgressKey = "homeBadgeProgress"
         const val homeBadgeLastOpenedKey = "homeBadgeLastOpened"
@@ -184,15 +206,23 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val autoBackupEnabledAtKey = "autoBackupEnabledAt"
         const val importResultPendingKey = "importResultPending"
         const val homeSortKey = "homeSort"
+        const val homeSortReversedKey = "homeSortReversed"
+        const val homeFolderSortKey = "homeFolderSort"
+        const val homeFolderSortReversedKey = "homeFolderSortReversed"
+        const val libraryFilterKey = "libraryFilter"
         const val historyEnabledKey = "historyEnabled"
         const val keepSharedCopiesKey = "keepSharedCopies"
         const val sharedCopyModeKey = "sharedCopyMode"
         const val scanModeKey = "scanMode"
         const val scanLocationsKey = "scanLocations"
+        const val scanBaselineScopeKey = "scanBaselineScope"
         const val translationModeKey = "translationMode"
         const val translationEngineKey = "translationEngine"
         const val translationTargetLanguageKey = "translationTargetLanguage"
         const val translationCustomUrlKey = "translationCustomUrl"
+        const val webSearchEngineKey = "webSearchEngine"
+        const val webSearchCustomUrlKey = "webSearchCustomUrl"
+        const val translationAppKey = "translationApp"
         const val dictionaryDefineWordsKey = "dictionaryDefineWords"
         const val textModeFontSizeKey = "textModeFontSize"
         const val textModeLineSpacingKey = "textModeLineSpacing"
@@ -218,6 +248,7 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val tapToTurnDefault = "LEFT_RIGHT"
         const val turnPageByMouseButtonsDefault = true
         const val pdfDarkThemeDefault = false
+        const val keepImageColorsInDarkThemeDefault = true
         const val appFollowSystemThemeDefault = true    // NEW: for version v2.1 M3 Theme
         const val pdfFollowSystemThemeDefault = false
         const val enableReloadButtonDefault = false
@@ -226,6 +257,7 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val annotationRenderingDefault = true
         const val screenOnDefault = false
         const val spaceBetweenPagesDefault = true
+        const val roundedPageCornersDefault = true
         const val hideDelayDefault = 3000
         const val spacingDefault = 10           // in dp
         const val minZoomDefault = 0.5f         //0.5f
@@ -238,11 +270,15 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val autoBackupMinuteDefault = 0
         const val inlineTextSelectionDefault = true
         const val detectExistingHighlightsDefault = true
+        const val underlineStyleDefault = false
+        const val highlightAuthorDefault = PdfiumCore.DEFAULT_HIGHLIGHT_AUTHOR
+        const val highlightAuthorMaxLength = 100
         const val searchIgnoreAccentsDefault = false
         const val searchZoomToResultDefault = false
         const val defaultTextModeDefault = false
         const val turnPageByVolumeButtonsDefault = false
         const val showScrollHandlePageCountDefault = false
+        const val scrollHandlePageStepsDefault = false
         const val showAppBarPageCountDefault = false
         const val alwaysHideMarginsDefault = false
         const val secondBarEnabledDefault = false
@@ -252,13 +288,15 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val fullScreenInfoShowPageNumberDefault = true
         const val fullScreenInfoShowReadingPercentageDefault = true
         const val doubleTapToExitEnabledDefault = false
+        const val showJumpBackPopupDefault = true
         const val doubleTapThreeStepZoomDefault = false
         const val openPdfsInSeparateWindowsDefault = true
+        const val openFullMenuDefault = false
         const val alwaysOpenAtFirstPageDefault = false
         const val autoFullScreenDefault = true
+        const val defaultZoomDefault = 100
+        const val rememberFullscreenSettingsDefault = true
         const val alwaysHorizontalDefault = false
-        const val pageBackgroundColorDefault = ""    // empty means follow the PDF theme background
-        const val defaultZoomDefault = 100          // 100% = fit to screen on document load
         const val scrollSpeedDefault = 3
         const val listFilterDefault = "RECENT"  // ListFilter.RECENT.name
         const val homeDisabledDefault = false
@@ -271,11 +309,18 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val homeListTitleLinesDefault = 2
         const val homeGridTitleLinesDefault = 2
         const val homeTitleEllipsizeDefault = "END"
+        const val tableOfContentsBordersDefault = true
         const val homeBadgeDefault = true
         const val homeSortDefault = "NAME"
+        const val homeFolderSortDefault = "NAME"
+        const val homeSortReversedDefault = false
+        const val libraryFilterDefault = "NONE"
         const val historyEnabledDefault = true
         const val keepSharedCopiesDefault = true
-        const val sharedCopyModeDefault = "ALWAYS_COPY"
+        const val sharedCopyModeDefault = "ASK"
+        const val pageBackgroundModeDefault = "APP_THEME"
+        const val colorThemeDefault = "DYNAMIC"
+        const val pageBackgroundColorDefault = -0x1000000     // 0xff000000
         const val scanModeDefault = "NOT_CONFIGURED"
         val scanLocationsDefault: Set<String> = emptySet()
         const val themeSystem = "system"
@@ -287,14 +332,17 @@ class Preferences(private val prefMan: SharedPreferences) {
         const val translationEngineDefault = "google"
         const val translationTargetLanguageDefault = ""
         const val translationCustomUrlDefault = ""
+        const val webSearchEngineDefault = "system"
+        const val webSearchCustomUrlDefault = ""
+        const val translationAppDefault = ""
         const val dictionaryDefineWordsDefault = true
         val fullScreenOverlayActionsDefault = ConfigurableAction.defaultFullScreenOverlayActionIds
         val shortcutBarActionsDefault = ConfigurableAction.defaultShortcutBarActionIds
+        val readerMenuQuickActionsDefault = ConfigurableAction.defaultReaderMenuQuickActionIds
 
         // Colors
-        const val pdfDarkBackgroundColor = -0x313132          // -0x313132 = 0xffcecece
-        const val pdfLightBackgroundColor = -0xcdcdce         // 0xff323232 = -0xcdcdce
-        const val pageBackgroundColorNone = -1                // sentinel: follow the PDF theme background
+        const val pdfDarkBackgroundColor = -0x1c1718          // 0xffe3e8e8
+        const val pdfLightBackgroundColor = -0xeeebeb         // 0xff111415
 
         // Constants
         const val highlightColorsCount = 6
@@ -316,10 +364,11 @@ class Preferences(private val prefMan: SharedPreferences) {
                 firstInstallKey, showFeaturesDialogKey, showExitFullscreenTipKey, highQualityKey, antiAliasingKey,
                 horizontalScrollKey, dualPageModeKey, dualPageFirstPageAloneKey, pageSnapKey,
                 pageFlingKey, browserScrollModeKey, singlePageModeKey, turnPageByMouseButtonsKey, pdfDarkThemeKey,
+                keepImageColorsInDarkThemeKey,
                 appFollowSystemThemeKey, pdfFollowSystemThemeKey, enableReloadButtonKey, screenOnKey,
-                spaceBetweenPagesKey, inlineTextSelectionKey, detectExistingHighlightsKey,
+                spaceBetweenPagesKey, roundedPageCornersKey, inlineTextSelectionKey, detectExistingHighlightsKey, underlineStyleKey,
                 searchIgnoreAccentsKey, searchZoomToResultKey, defaultTextModeKey,
-                turnPageByVolumeButtonsKey, showScrollHandlePageCountKey, showAppBarPageCountKey,
+                turnPageByVolumeButtonsKey, showScrollHandlePageCountKey, scrollHandlePageStepsKey, showAppBarPageCountKey,
                 alwaysHideMarginsKey, secondBarEnabledKey, hideButtonsLabelsKey,
                 fullScreenInfoShowTimeKey, fullScreenInfoShowPdfNameKey,
                 fullScreenInfoShowPageNumberKey, fullScreenInfoShowReadingPercentageKey,
@@ -327,8 +376,10 @@ class Preferences(private val prefMan: SharedPreferences) {
                 autoFullScreenKey, alwaysHorizontalKey, homeDisabledKey, homeShowPdfTitleKey,
                 homeFolderFlatKey, homeBadgePagesKey, homeBadgeProgressKey, homeBadgeLastOpenedKey,
                 homeBadgeFileSizeKey, homeBadgeStatusKey, historyEnabledKey, keepSharedCopiesKey,
-                dictionaryDefineWordsKey, autoBackupEnabledKey, openPdfsInSeparateWindowsKey,
-                textModeReadableLineLengthKey,
+                dictionaryDefineWordsKey, autoBackupEnabledKey, openPdfsInSeparateWindowsKey, openFullMenuKey,
+                textModeReadableLineLengthKey, tableOfContentsBordersKey,
+                homeSortReversedKey, homeFolderSortReversedKey, showJumpBackPopupKey,
+                rememberFullscreenSettingsKey, savedFullscreenZoomLockKey, savedFullscreenHorizontalLockKey,
             ).forEach { put(it, kindBoolean) }
             listOf(
                 hideDelayKey, goToPageGridColumnsKey, scrollSpeedKey, homeListTitleLinesKey,
@@ -340,19 +391,23 @@ class Preferences(private val prefMan: SharedPreferences) {
             ).forEach { put(it, kindLong) }
             listOf(
                 partSizeKey, maxZoomKey, textModeFontSizeKey, textModeLineSpacingKey,
+                savedFullscreenBrightnessKey,
             ).forEach { put(it, kindFloat) }
             listOf(
                 interfaceThemeKey, pdfPagesThemeKey, primaryButtonActionKey,
                 secondaryButtonActionKey, fullScreenOverlayActionOrderKey, shortcutBarActionOrderKey,
-                highlightColorsKey, listFilterKey, homeTabKey, homeViewModeKey, homeProgressStyleKey,
-                homeGridSizeKey, homeTitleEllipsizeKey, homeSortKey, scanModeKey, pageFitPolicyKey,
+                readerMenuQuickActionOrderKey,
+                highlightColorsKey, customHighlightColorsKey, listFilterKey, homeTabKey, homeViewModeKey, homeProgressStyleKey,
+                homeGridSizeKey, homeTitleEllipsizeKey, homeSortKey, homeFolderSortKey, libraryFilterKey, scanModeKey, pageFitPolicyKey,
                 tapToTurnKey, backupFolderTreeUriKey, autoBackupLastErrorKey, translationModeKey,
-                translationEngineKey, translationTargetLanguageKey, translationCustomUrlKey,
+                translationEngineKey, translationTargetLanguageKey, translationCustomUrlKey, translationAppKey,
+                webSearchEngineKey, webSearchCustomUrlKey,
                 importResultPendingKey, textModeThemeKey, textModeFontFamilyKey,
-                sharedCopyModeKey,
+                sharedCopyModeKey, pageBackgroundModeKey, colorThemeKey, highlightAuthorKey,
+                savedFullscreenRotationLockKey,
             ).forEach { put(it, kindString) }
             listOf(
-                fullScreenOverlayActionsKey, shortcutBarActionsKey, scanLocationsKey,
+                fullScreenOverlayActionsKey, shortcutBarActionsKey, readerMenuQuickActionsKey, scanLocationsKey,
             ).forEach { put(it, kindStringSet) }
         }
 
@@ -364,12 +419,17 @@ class Preferences(private val prefMan: SharedPreferences) {
             homeGridSizeKey to HomeGridSize.entries.map { it.name }.toSet(),
             homeTitleEllipsizeKey to HomeTitleEllipsize.entries.map { it.name }.toSet(),
             homeSortKey to HomeSortOrder.entries.map { it.name }.toSet(),
+            homeFolderSortKey to HomeSortOrder.entries.map { it.name }.toSet(),
+            libraryFilterKey to LibraryFilter.entries.map { it.name }.toSet(),
             scanModeKey to ScanMode.entries.map { it.name }.toSet(),
             pageFitPolicyKey to PageFitPolicy.entries.map { it.name }.toSet(),
             tapToTurnKey to TapToTurnZones.entries.map { it.name }.toSet(),
             textModeThemeKey to ReaderTheme.entries.map { it.name }.toSet(),
             textModeFontFamilyKey to ReaderFontFamily.entries.map { it.name }.toSet(),
             sharedCopyModeKey to SharedCopyMode.entries.map { it.name }.toSet(),
+            webSearchEngineKey to WebSearchEngine.entries.map { it.id }.toSet(),
+            pageBackgroundModeKey to PageBackgroundMode.entries.map { it.name }.toSet(),
+            colorThemeKey to ColorTheme.entries.map { it.name }.toSet(),
         )
     }
 
@@ -392,6 +452,7 @@ class Preferences(private val prefMan: SharedPreferences) {
     fun getTapToTurnZones() = safeGetEnum<TapToTurnZones>(tapToTurnKey, tapToTurnDefault)
     fun getTurnPageByMouseButtons() = safeGetBoolean(turnPageByMouseButtonsKey, turnPageByMouseButtonsDefault)
     fun getPdfDarkTheme() = safeGetBoolean(pdfDarkThemeKey, pdfDarkThemeDefault)
+    fun getKeepImageColorsInDarkTheme() = safeGetBoolean(keepImageColorsInDarkThemeKey, keepImageColorsInDarkThemeDefault)
     fun getAppFollowSystemTheme() = safeGetBoolean(appFollowSystemThemeKey, appFollowSystemThemeDefault)
     fun getPdfFollowSystemTheme() = safeGetBoolean(pdfFollowSystemThemeKey, pdfFollowSystemThemeDefault)
     fun getInterfaceTheme(): String {
@@ -402,8 +463,12 @@ class Preferences(private val prefMan: SharedPreferences) {
         return safeGetString(pdfPagesThemeKey, null)
             ?: if (getPdfFollowSystemTheme()) themeSystem else if (getPdfDarkTheme()) themeDark else themeLight
     }
+    fun getPageBackgroundMode() = safeGetEnum<PageBackgroundMode>(pageBackgroundModeKey, pageBackgroundModeDefault)
+    fun getColorTheme() = safeGetEnum<ColorTheme>(colorThemeKey, colorThemeDefault)
+    fun getPageBackgroundColor() = safeGetInt(pageBackgroundColorKey, pageBackgroundColorDefault)
     fun getScreenOn() = safeGetBoolean(screenOnKey, screenOnDefault)
     fun getSpaceBetweenPages() = safeGetBoolean(spaceBetweenPagesKey, spaceBetweenPagesDefault)
+    fun getRoundedPageCorners() = safeGetBoolean(roundedPageCornersKey, roundedPageCornersDefault)
     fun getHideDelay() = safeGetInt(hideDelayKey, hideDelayDefault)
     fun getPartSize() = safeGetFloat(partSizeKey, partSizeDefault)
 
@@ -446,27 +511,46 @@ class Preferences(private val prefMan: SharedPreferences) {
 
     fun getTranslationCustomUrl() = safeGetString(translationCustomUrlKey, translationCustomUrlDefault)
         ?: translationCustomUrlDefault
+    fun getWebSearchEngine() = safeGetString(webSearchEngineKey, webSearchEngineDefault) ?: webSearchEngineDefault
+    fun getWebSearchCustomUrl() = safeGetString(webSearchCustomUrlKey, webSearchCustomUrlDefault)
+        ?: webSearchCustomUrlDefault
+
+    fun getTranslationApp() = safeGetString(translationAppKey, translationAppDefault) ?: translationAppDefault
 
     fun getDictionaryDefineWords() = safeGetBoolean(dictionaryDefineWordsKey, dictionaryDefineWordsDefault)
     fun getMaxZoom() = safeGetFloat(maxZoomKey, maxZoomDefault)
     fun getInlineTextSelection() = safeGetBoolean(inlineTextSelectionKey, inlineTextSelectionDefault)
     fun getDetectExistingHighlights() = safeGetBoolean(detectExistingHighlightsKey, detectExistingHighlightsDefault)
+    fun getUnderlineStyle() = safeGetBoolean(underlineStyleKey, underlineStyleDefault)
+    fun getCustomHighlightColors(): List<Int> {
+        val presetColors = HighlightPalette.selectable.map { it.colorValue }.toSet()
+        return safeGetString(customHighlightColorsKey, null).orEmpty()
+            .split(",")
+            .mapNotNull(::parseHexColor)
+            .filter { it !in presetColors }
+            .distinct()
+    }
     fun getHighlightColors(): List<Int> {
-        val stored = safeGetString(highlightColorsKey, null)
-            ?.split(",")
-            ?.mapNotNull(HighlightPalette::fromName)
-            ?: HighlightPalette.defaultSelection
-        return (stored + HighlightPalette.defaultSelection)
-            .filter { it in HighlightPalette.selectable }
+        val custom = getCustomHighlightColors().toSet()
+        val stored = safeGetString(highlightColorsKey, null).orEmpty()
+            .split(",")
+            .mapNotNull { token ->
+                HighlightPalette.fromName(token)?.takeIf { it in HighlightPalette.selectable }?.colorValue
+                    ?: parseHexColor(token)?.takeIf { it in custom }
+            }
+        return (stored + HighlightPalette.defaultSelection.map { it.colorValue })
             .distinct()
             .take(highlightColorsCount)
-            .map { it.colorValue }
     }
+    fun getHighlightAuthor(): String = safeGetString(highlightAuthorKey, null)?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: highlightAuthorDefault
     fun getSearchIgnoreAccents() = safeGetBoolean(searchIgnoreAccentsKey, searchIgnoreAccentsDefault)
     fun getSearchZoomToResult() = safeGetBoolean(searchZoomToResultKey, searchZoomToResultDefault)
     fun getDefaultTextMode() = safeGetBoolean(defaultTextModeKey, defaultTextModeDefault)
     fun getTurnPageByVolumeButtons() = safeGetBoolean(turnPageByVolumeButtonsKey, turnPageByVolumeButtonsDefault)
     fun getShowScrollHandlePageCount() = safeGetBoolean(showScrollHandlePageCountKey, showScrollHandlePageCountDefault)
+    fun getScrollHandlePageSteps() = safeGetBoolean(scrollHandlePageStepsKey, scrollHandlePageStepsDefault)
     fun getShowAppBarPageCount() = safeGetBoolean(showAppBarPageCountKey, showAppBarPageCountDefault)
     fun getAlwaysHideMargins() = safeGetBoolean(alwaysHideMarginsKey, alwaysHideMarginsDefault)
     fun getSecondBarEnabled() = safeGetBoolean(secondBarEnabledKey, secondBarEnabledDefault)
@@ -476,23 +560,22 @@ class Preferences(private val prefMan: SharedPreferences) {
     fun getFullScreenInfoShowPageNumber() = safeGetBoolean(fullScreenInfoShowPageNumberKey, fullScreenInfoShowPageNumberDefault)
     fun getFullScreenInfoShowReadingPercentage() = safeGetBoolean(fullScreenInfoShowReadingPercentageKey, fullScreenInfoShowReadingPercentageDefault)
     fun getDoubleTapToExitEnabled() = safeGetBoolean(doubleTapToExitEnabledKey, doubleTapToExitEnabledDefault)
+    fun getShowJumpBackPopup() = safeGetBoolean(showJumpBackPopupKey, showJumpBackPopupDefault)
     fun getDoubleTapThreeStepZoom() = safeGetBoolean(doubleTapThreeStepZoomKey, doubleTapThreeStepZoomDefault)
     fun getOpenPdfsInSeparateWindows() = safeGetBoolean(openPdfsInSeparateWindowsKey, openPdfsInSeparateWindowsDefault)
+    fun getOpenFullMenu() = safeGetBoolean(openFullMenuKey, openFullMenuDefault)
 
     fun getAlwaysOpenAtFirstPage() = safeGetBoolean(alwaysOpenAtFirstPageKey, alwaysOpenAtFirstPageDefault)
     fun getAutoFullScreen() = safeGetBoolean(autoFullScreenKey, autoFullScreenDefault)
-    fun getAlwaysHorizontal() = safeGetBoolean(alwaysHorizontalKey, alwaysHorizontalDefault)
-    /**
-     * Returns the custom page canvas color, or `null` when the user wants to follow the
-     * PDF theme background. Stored as a hex string; `null` (rather than a sentinel Int)
-     * is used to distinguish "no custom color" from pure white (#FFFFFF == 0xFFFFFFFF == -1).
-     */
-    fun getPageBackgroundColor(): Int? {
-        val stored = safeGetString(pageBackgroundColorKey, pageBackgroundColorDefault).orEmpty()
-        if (stored.isBlank()) return null
-        return runCatching { Color.parseColor(stored) }.getOrNull()
-    }
     fun getDefaultZoom() = safeGetInt(defaultZoomKey, defaultZoomDefault)
+    fun getRememberFullscreenSettings() =
+        safeGetBoolean(rememberFullscreenSettingsKey, rememberFullscreenSettingsDefault)
+    fun getSavedFullscreenZoomLock() = safeGetBoolean(savedFullscreenZoomLockKey, false)
+    fun getSavedFullscreenHorizontalLock() = safeGetBoolean(savedFullscreenHorizontalLockKey, false)
+    fun getSavedFullscreenRotationLock() = safeGetString(savedFullscreenRotationLockKey, null)
+    fun getSavedFullscreenBrightness(): Float? =
+        safeGetFloat(savedFullscreenBrightnessKey, -1f).takeIf { prefMan.contains(savedFullscreenBrightnessKey) }
+    fun getAlwaysHorizontal() = safeGetBoolean(alwaysHorizontalKey, alwaysHorizontalDefault)
     fun getEnableReloadButton() = safeGetBoolean(enableReloadButtonKey, enableReloadButtonDefault)
     fun getPrimaryButtonAction() = safeGetString(
         primaryButtonActionKey,
@@ -524,6 +607,16 @@ class Preferences(private val prefMan: SharedPreferences) {
             ?.filter { it.isNotBlank() }
             ?: ConfigurableAction.defaultShortcutBarOrder.map { it.id }
     }
+    fun getReaderMenuQuickActions(): Set<String> {
+        return safeGetStringSet(readerMenuQuickActionsKey, readerMenuQuickActionsDefault)?.toSet()
+            ?: readerMenuQuickActionsDefault
+    }
+    fun getReaderMenuQuickActionOrder(): List<String> {
+        return safeGetString(readerMenuQuickActionOrderKey, null)
+            ?.split(",")
+            ?.filter { it.isNotBlank() }
+            ?: ConfigurableAction.defaultReaderMenuQuickOrder.map { it.id }
+    }
     fun getScrollSpeed() = safeGetInt(scrollSpeedKey, scrollSpeedDefault)
     fun getListFilter() = safeGetEnum<ListFilter>(listFilterKey, listFilterDefault)
     fun getHomeDisabled() = safeGetBoolean(homeDisabledKey, homeDisabledDefault)
@@ -536,20 +629,31 @@ class Preferences(private val prefMan: SharedPreferences) {
     fun getHomeListTitleLines() = safeGetInt(homeListTitleLinesKey, homeListTitleLinesDefault)
     fun getHomeGridTitleLines() = safeGetInt(homeGridTitleLinesKey, homeGridTitleLinesDefault)
     fun getHomeTitleEllipsize() = safeGetEnum<HomeTitleEllipsize>(homeTitleEllipsizeKey, homeTitleEllipsizeDefault)
+    fun getTableOfContentsBorders() = safeGetBoolean(tableOfContentsBordersKey, tableOfContentsBordersDefault)
     fun getHomeBadgePages() = safeGetBoolean(homeBadgePagesKey, homeBadgeDefault)
     fun getHomeBadgeProgress() = safeGetBoolean(homeBadgeProgressKey, homeBadgeDefault)
     fun getHomeBadgeLastOpened() = safeGetBoolean(homeBadgeLastOpenedKey, homeBadgeDefault)
     fun getHomeBadgeFileSize() = safeGetBoolean(homeBadgeFileSizeKey, homeBadgeDefault)
     fun getHomeBadgeStatus() = safeGetBoolean(homeBadgeStatusKey, homeBadgeDefault)
     fun getHomeSort() = safeGetEnum<HomeSortOrder>(homeSortKey, homeSortDefault)
+    fun getHomeSortReversed() = safeGetBoolean(homeSortReversedKey, homeSortReversedDefault)
+    fun getHomeFolderSort() = safeGetEnum<HomeSortOrder>(homeFolderSortKey, homeFolderSortDefault)
+    fun getHomeFolderSortReversed() = safeGetBoolean(homeFolderSortReversedKey, homeSortReversedDefault)
+    fun getTabSort(tab: HomeTab) = if (tab == HomeTab.FOLDERS) {
+        HomeSort(getHomeFolderSort(), getHomeFolderSortReversed())
+    } else {
+        HomeSort(getHomeSort(), getHomeSortReversed())
+    }
+    fun getLibraryFilter() = safeGetEnum<LibraryFilter>(libraryFilterKey, libraryFilterDefault)
     fun getHistoryEnabled() = safeGetBoolean(historyEnabledKey, historyEnabledDefault)
 
     fun getKeepSharedCopies() = safeGetBoolean(keepSharedCopiesKey, keepSharedCopiesDefault)
     fun getSharedCopyMode(): SharedCopyMode {
-        val fallback = if (getKeepSharedCopies()) sharedCopyModeDefault else SharedCopyMode.ASK.name
+        val fallback = sharedCopyModeFallback(prefMan.contains(keepSharedCopiesKey), getKeepSharedCopies()).name
         return safeGetEnum(sharedCopyModeKey, fallback)
     }
     fun getScanMode() = safeGetEnum<ScanMode>(scanModeKey, scanModeDefault)
+    fun getScanBaselineScope(): String? = safeGetString(scanBaselineScopeKey, null)
     fun getScanLocations(): Set<String> {
         return safeGetStringSet(scanLocationsKey, scanLocationsDefault)?.toSet()
             ?: scanLocationsDefault
@@ -584,6 +688,13 @@ class Preferences(private val prefMan: SharedPreferences) {
         .putString(pdfPagesThemeKey, value)
         .putBoolean(pdfFollowSystemThemeKey, value == themeSystem)
         .putBoolean(pdfDarkThemeKey, value == themeDark)
+        .apply()
+    fun setColorTheme(theme: ColorTheme) = prefMan.edit()
+        .putString(colorThemeKey, theme.name)
+        .apply()
+    fun setPageBackground(mode: PageBackgroundMode, color: Int) = prefMan.edit()
+        .putString(pageBackgroundModeKey, mode.name)
+        .putInt(pageBackgroundColorKey, color)
         .apply()
     fun setScreenOn(value: Boolean) = prefMan.edit().putBoolean(screenOnKey, value).apply()
     fun setSpaceBetweenPages(value: Boolean) = prefMan.edit().putBoolean(spaceBetweenPagesKey, value).apply()
@@ -626,34 +737,87 @@ class Preferences(private val prefMan: SharedPreferences) {
     fun setTranslationTargetLanguage(value: String) = prefMan.edit().putString(translationTargetLanguageKey, value).apply()
 
     fun setTranslationCustomUrl(value: String) = prefMan.edit().putString(translationCustomUrlKey, value).apply()
+    fun setWebSearchEngine(value: String) = prefMan.edit().putString(webSearchEngineKey, value).apply()
+    fun setWebSearchCustomEngine(url: String) = prefMan.edit()
+        .putString(webSearchCustomUrlKey, url)
+        .putString(webSearchEngineKey, WebSearchEngine.CUSTOM.id)
+        .apply()
+
+    fun setTranslationApp(value: String) = prefMan.edit().putString(translationAppKey, value).apply()
 
     fun setMaxZoom(value: Float) = prefMan.edit().putFloat(maxZoomKey, value).apply()
     fun setInlineTextSelection(value: Boolean) = prefMan.edit().putBoolean(inlineTextSelectionKey, value).apply()
     fun setDetectExistingHighlights(value: Boolean) = prefMan.edit().putBoolean(detectExistingHighlightsKey, value).apply()
-    fun setHighlightColors(value: List<HighlightPalette>) = prefMan.edit()
-        .putString(highlightColorsKey, value.joinToString(",") { it.name })
+    fun setUnderlineStyle(value: Boolean) = prefMan.edit().putBoolean(underlineStyleKey, value).apply()
+    fun setHighlightColors(selected: List<Int>, custom: List<Int>) = prefMan.edit()
+        .putString(highlightColorsKey, selected.joinToString(",") { color ->
+            HighlightPalette.selectable.firstOrNull { it.colorValue == color }?.name ?: formatHexColor(color)
+        })
+        .putString(customHighlightColorsKey, custom.joinToString(",", transform = ::formatHexColor))
         .apply()
+    fun setHighlightAuthor(value: String) {
+        val author = value.trim()
+        if (author.isEmpty() || author == highlightAuthorDefault) {
+            prefMan.edit().remove(highlightAuthorKey).apply()
+        } else {
+            prefMan.edit().putString(highlightAuthorKey, author).apply()
+        }
+    }
     fun setSearchIgnoreAccents(value: Boolean) = prefMan.edit().putBoolean(searchIgnoreAccentsKey, value).apply()
     fun setDefaultTextMode(value: Boolean) = prefMan.edit().putBoolean(defaultTextModeKey, value).apply()
     fun setTurnPageByVolumeButtons(value: Boolean) = prefMan.edit().putBoolean(turnPageByVolumeButtonsKey, value).apply()
     fun setShowScrollHandlePageCount(value: Boolean) = prefMan.edit().putBoolean(showScrollHandlePageCountKey, value).apply()
+    fun setScrollHandlePageSteps(value: Boolean) = prefMan.edit().putBoolean(scrollHandlePageStepsKey, value).apply()
     fun setShowAppBarPageCount(value: Boolean) = prefMan.edit().putBoolean(showAppBarPageCountKey, value).apply()
     fun setAlwaysHideMargins(value: Boolean) = prefMan.edit().putBoolean(alwaysHideMarginsKey, value).apply()
     fun setSecondBarEnabled(value: Boolean) = prefMan.edit().putBoolean(secondBarEnabledKey, value).apply()
     fun setDoubleTapToExitEnabled(value: Boolean) = prefMan.edit().putBoolean(doubleTapToExitEnabledKey, value).apply()
     fun setDoubleTapThreeStepZoom(value: Boolean) = prefMan.edit().putBoolean(doubleTapThreeStepZoomKey, value).apply()
     fun setOpenPdfsInSeparateWindows(value: Boolean) = prefMan.edit().putBoolean(openPdfsInSeparateWindowsKey, value).apply()
+    fun setOpenFullMenu(value: Boolean) = prefMan.edit().putBoolean(openFullMenuKey, value).apply()
     fun setAutoFullScreen(value: Boolean) = prefMan.edit().putBoolean(autoFullScreenKey, value).apply()
-    fun setAlwaysHorizontal(value: Boolean) = prefMan.edit().putBoolean(alwaysHorizontalKey, value).apply()
-    fun setPageBackgroundColor(value: Int) {
-        val hex = String.format("#%08X", 0xFFFFFFFFL and value.toLong())
-        prefMan.edit().putString(pageBackgroundColorKey, hex).apply()
+    fun setDefaultZoom(value: Int) = prefMan.edit().putInt(defaultZoomKey, value).apply()
+    fun setRememberFullscreenSettings(value: Boolean) {
+        prefMan.edit().putBoolean(rememberFullscreenSettingsKey, value).apply()
+        if (!value) {
+            clearSavedFullscreenSettings()
+        }
     }
 
-    fun resetPageBackgroundColor() {
-        prefMan.edit().putString(pageBackgroundColorKey, pageBackgroundColorDefault).apply()
+    fun setSavedFullscreenSettings(zoomLock: Boolean, horizontalLock: Boolean, rotationLock: String?, brightness: Float?) {
+        val editor = prefMan.edit()
+        if (zoomLock) {
+            editor.putBoolean(savedFullscreenZoomLockKey, true)
+        } else {
+            editor.remove(savedFullscreenZoomLockKey)
+        }
+        if (horizontalLock) {
+            editor.putBoolean(savedFullscreenHorizontalLockKey, true)
+        } else {
+            editor.remove(savedFullscreenHorizontalLockKey)
+        }
+        if (rotationLock != null) {
+            editor.putString(savedFullscreenRotationLockKey, rotationLock)
+        } else {
+            editor.remove(savedFullscreenRotationLockKey)
+        }
+        if (brightness != null) {
+            editor.putFloat(savedFullscreenBrightnessKey, brightness)
+        } else {
+            editor.remove(savedFullscreenBrightnessKey)
+        }
+        editor.apply()
     }
-    fun setDefaultZoom(value: Int) = prefMan.edit().putInt(defaultZoomKey, value).apply()
+
+    fun clearSavedFullscreenSettings() {
+        prefMan.edit()
+            .remove(savedFullscreenZoomLockKey)
+            .remove(savedFullscreenHorizontalLockKey)
+            .remove(savedFullscreenRotationLockKey)
+            .remove(savedFullscreenBrightnessKey)
+            .apply()
+    }
+    fun setAlwaysHorizontal(value: Boolean) = prefMan.edit().putBoolean(alwaysHorizontalKey, value).apply()
     fun setHideButtonsLabels(value: Boolean) = prefMan.edit().putBoolean(hideButtonsLabelsKey, value).apply()
     fun setFullScreenInfoShowTime(value: Boolean) = prefMan.edit().putBoolean(fullScreenInfoShowTimeKey, value).apply()
     fun setFullScreenInfoShowPdfName(value: Boolean) = prefMan.edit().putBoolean(fullScreenInfoShowPdfNameKey, value).apply()
@@ -670,6 +834,10 @@ class Preferences(private val prefMan: SharedPreferences) {
     fun setShortcutBarActionOrder(value: List<String>) = prefMan.edit()
         .putString(shortcutBarActionOrderKey, value.joinToString(","))
         .apply()
+    fun setReaderMenuQuickActions(value: Set<String>) = prefMan.edit().putStringSet(readerMenuQuickActionsKey, value).apply()
+    fun setReaderMenuQuickActionOrder(value: List<String>) = prefMan.edit()
+        .putString(readerMenuQuickActionOrderKey, value.joinToString(","))
+        .apply()
     fun setScrollSpeed(value: Int) = prefMan.edit().putInt(scrollSpeedKey, value).apply()
     fun setListFilter(value: ListFilter) = prefMan.edit().putString(listFilterKey, value.name).apply()
     fun setHomeDisabled(value: Boolean) = prefMan.edit().putBoolean(homeDisabledKey, value).apply()
@@ -682,12 +850,24 @@ class Preferences(private val prefMan: SharedPreferences) {
     fun setHomeListTitleLines(value: Int) = prefMan.edit().putInt(homeListTitleLinesKey, value).apply()
     fun setHomeGridTitleLines(value: Int) = prefMan.edit().putInt(homeGridTitleLinesKey, value).apply()
     fun setHomeTitleEllipsize(value: HomeTitleEllipsize) = prefMan.edit().putString(homeTitleEllipsizeKey, value.name).apply()
+    fun setTableOfContentsBorders(value: Boolean) = prefMan.edit().putBoolean(tableOfContentsBordersKey, value).apply()
     fun setHomeBadgePages(value: Boolean) = prefMan.edit().putBoolean(homeBadgePagesKey, value).apply()
     fun setHomeBadgeProgress(value: Boolean) = prefMan.edit().putBoolean(homeBadgeProgressKey, value).apply()
     fun setHomeBadgeLastOpened(value: Boolean) = prefMan.edit().putBoolean(homeBadgeLastOpenedKey, value).apply()
     fun setHomeBadgeFileSize(value: Boolean) = prefMan.edit().putBoolean(homeBadgeFileSizeKey, value).apply()
     fun setHomeBadgeStatus(value: Boolean) = prefMan.edit().putBoolean(homeBadgeStatusKey, value).apply()
     fun setHomeSort(value: HomeSortOrder) = prefMan.edit().putString(homeSortKey, value.name).apply()
+    fun setHomeSortReversed(value: Boolean) = prefMan.edit().putBoolean(homeSortReversedKey, value).apply()
+    fun setHomeFolderSort(value: HomeSortOrder) = prefMan.edit().putString(homeFolderSortKey, value.name).apply()
+    fun setHomeFolderSortReversed(value: Boolean) = prefMan.edit().putBoolean(homeFolderSortReversedKey, value).apply()
+    fun setTabSort(tab: HomeTab, sort: HomeSort) {
+        val folders = tab == HomeTab.FOLDERS
+        prefMan.edit()
+            .putString(if (folders) homeFolderSortKey else homeSortKey, sort.order.name)
+            .putBoolean(if (folders) homeFolderSortReversedKey else homeSortReversedKey, sort.reversed)
+            .apply()
+    }
+    fun setLibraryFilter(value: LibraryFilter) = prefMan.edit().putString(libraryFilterKey, value.name).apply()
     fun setHistoryEnabled(value: Boolean) = prefMan.edit().putBoolean(historyEnabledKey, value).apply()
 
     fun setKeepSharedCopies(value: Boolean) = prefMan.edit().putBoolean(keepSharedCopiesKey, value).apply()
@@ -695,4 +875,14 @@ class Preferences(private val prefMan: SharedPreferences) {
     fun setScanMode(value: ScanMode) = prefMan.edit().putString(scanModeKey, value.name).apply()
     fun setScanLocations(value: Set<String>) = prefMan.edit().putStringSet(scanLocationsKey, value).apply()
 
+    fun setScanScope(mode: ScanMode, locations: Set<String>) = prefMan.edit()
+        .putString(scanModeKey, mode.name)
+        .putStringSet(scanLocationsKey, locations.toSet())
+        .apply()
+
+    fun setScanBaselineScope(value: String) = prefMan.edit().putString(scanBaselineScopeKey, value).apply()
+
 }
+
+internal fun sharedCopyModeFallback(legacyKeyPresent: Boolean, legacyValue: Boolean): SharedCopyMode =
+    if (legacyKeyPresent && legacyValue) SharedCopyMode.ALWAYS_COPY else SharedCopyMode.ASK

@@ -20,11 +20,13 @@ import static com.github.barteksc.pdfviewer.util.Constants.PRELOAD_OFFSET;
 
 import android.graphics.RectF;
 
+import com.github.barteksc.pdfviewer.model.PagePart;
 import com.github.barteksc.pdfviewer.util.Constants;
 import com.github.barteksc.pdfviewer.util.MathUtils;
 import com.github.barteksc.pdfviewer.util.Util;
 import com.shockwave.pdfium.util.SizeF;
 
+import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 
@@ -36,11 +38,9 @@ class PagesLoader {
     private float yOffset;
     private float pageRelativePartWidth;
     private float pageRelativePartHeight;
-    private float partRenderWidth;
-    private float partRenderHeight;
     private final int preloadOffset;
 
-    private class Holder {
+    static class Holder {
         int row;
         int col;
 
@@ -53,7 +53,7 @@ class PagesLoader {
         }
     }
 
-    private class RenderRange {
+    static class RenderRange {
         int page;
         GridSize gridSize;
         Holder leftTop;
@@ -77,7 +77,48 @@ class PagesLoader {
         }
     }
 
-    private class GridSize {
+    private static class DebugCell {
+        final int page;
+        final RectF bounds;
+
+        DebugCell(int page, RectF bounds) {
+            this.page = page;
+            this.bounds = bounds;
+        }
+    }
+
+    private final List<DebugCell> debugCells = new ArrayList<>();
+
+    private void debugBeginPass() {
+        if (PDFView.isDebugStateEnabled()) {
+            debugCells.clear();
+        }
+    }
+
+    private void debugRecordCell(int page, RectF pageRelativeBounds) {
+        if (PDFView.isDebugStateEnabled()) {
+            debugCells.add(new DebugCell(page, new RectF(pageRelativeBounds)));
+        }
+    }
+
+    String debugQuality() {
+        if (debugCells.isEmpty()) {
+            return "none";
+        }
+        boolean snapshot = false;
+        for (DebugCell cell : debugCells) {
+            PagePart part = pdfView.cacheManager.debugActivePart(cell.page, cell.bounds);
+            if (part == null || part.isStale() || part.getGeneration() != pdfView.getPageGeneration(cell.page)) {
+                return "preview";
+            }
+            if (part.isSnapshot()) {
+                snapshot = true;
+            }
+        }
+        return snapshot ? "snapshot" : "full";
+    }
+
+    static class GridSize {
         int rows;
         int cols;
 
@@ -95,12 +136,12 @@ class PagesLoader {
         this.preloadOffset = Util.getDP(pdfView.getContext(), PRELOAD_OFFSET);
     }
 
-    private void getPageColsRows(GridSize grid, int pageIndex) {
-        SizeF size = pdfView.pdfFile.getPageSize(pageIndex);
+    static void getPageColsRows(ViewportMath.Layout layout, float zoom, GridSize grid, int pageIndex) {
+        SizeF size = layout.getPageSize(pageIndex);
         float ratioX = 1f / size.getWidth();
         float ratioY = 1f / size.getHeight();
-        final float partHeight = (Constants.PART_SIZE * ratioY) / pdfView.getZoom();
-        final float partWidth = (Constants.PART_SIZE * ratioX) / pdfView.getZoom();
+        final float partHeight = (Constants.PART_SIZE * ratioY) / zoom;
+        final float partWidth = (Constants.PART_SIZE * ratioX) / zoom;
         grid.rows = MathUtils.ceil(1f / partHeight);
         grid.cols = MathUtils.ceil(1f / partWidth);
     }
@@ -108,8 +149,42 @@ class PagesLoader {
     private void calculatePartSize(GridSize grid) {
         pageRelativePartWidth = 1f / (float) grid.cols;
         pageRelativePartHeight = 1f / (float) grid.rows;
-        partRenderWidth = Constants.PART_SIZE / pageRelativePartWidth;
-        partRenderHeight = Constants.PART_SIZE / pageRelativePartHeight;
+    }
+
+    static int tilePixelEdge(float pageRelativeEdge, float pageLength, float zoom) {
+        return (int) (pageRelativeEdge * pageLength * zoom);
+    }
+
+    static int tilePixelSpan(float pageRelativeStart, float pageRelativeEnd, float pageLength, float zoom) {
+        return tilePixelEdge(pageRelativeEnd, pageLength, zoom) - tilePixelEdge(pageRelativeStart, pageLength, zoom);
+    }
+
+    static void visiblePageBounds(RectF pageRelativeBounds, float pageLeft, float pageTop, float pageWidth, float pageHeight,
+                                  float viewWidth, float viewHeight,
+                                  float marginLeft, float marginTop, float marginRight, float marginBottom) {
+        pageRelativeBounds.left = visibleEdge(-pageLeft - marginLeft, pageWidth, false);
+        pageRelativeBounds.top = visibleEdge(-pageTop - marginTop, pageHeight, false);
+        pageRelativeBounds.right = visibleEdge(viewWidth - pageLeft + marginRight, pageWidth, true);
+        pageRelativeBounds.bottom = visibleEdge(viewHeight - pageTop + marginBottom, pageHeight, true);
+    }
+
+    private static float visibleEdge(float pagePixel, float pageLength, boolean end) {
+        float pixel = (float) (end ? Math.ceil(pagePixel) : Math.floor(pagePixel));
+        return Math.max(0f, Math.min(1f, pixel / pageLength));
+    }
+
+    static float devicePixelSnap(float translation) {
+        return Math.round(translation) - translation;
+    }
+
+    static void tileDestination(RectF destination, RectF pageRelativeBounds, SizeF pageSize, float zoom,
+                                float translationX, float translationY) {
+        float snapX = devicePixelSnap(translationX);
+        float snapY = devicePixelSnap(translationY);
+        destination.left = tilePixelEdge(pageRelativeBounds.left, pageSize.getWidth(), zoom) + snapX;
+        destination.top = tilePixelEdge(pageRelativeBounds.top, pageSize.getHeight(), zoom) + snapY;
+        destination.right = tilePixelEdge(pageRelativeBounds.right, pageSize.getWidth(), zoom) + snapX;
+        destination.bottom = tilePixelEdge(pageRelativeBounds.bottom, pageSize.getHeight(), zoom) + snapY;
     }
 
 
@@ -117,6 +192,11 @@ class PagesLoader {
      * calculate the render range of each page
      */
     private List<RenderRange> getRenderRangeList(float firstXOffset, float firstYOffset, float lastXOffset, float lastYOffset) {
+        return getRenderRangeList(pdfView.pdfFile, pdfView.getZoom(), pdfView.isSwipeVertical(),
+                firstXOffset, firstYOffset, lastXOffset, lastYOffset);
+    }
+
+    static List<RenderRange> getRenderRangeList(ViewportMath.Layout layout, float zoom, boolean swipeVertical, float firstXOffset, float firstYOffset, float lastXOffset, float lastYOffset) {
 
         float fixedFirstXOffset = -MathUtils.max(firstXOffset, 0);
         float fixedFirstYOffset = -MathUtils.max(firstYOffset, 0);
@@ -124,11 +204,11 @@ class PagesLoader {
         float fixedLastXOffset = -MathUtils.max(lastXOffset, 0);
         float fixedLastYOffset = -MathUtils.max(lastYOffset, 0);
 
-        float offsetFirst = pdfView.isSwipeVertical() ? fixedFirstYOffset : fixedFirstXOffset;
-        float offsetLast = pdfView.isSwipeVertical() ? fixedLastYOffset : fixedLastXOffset;
+        float offsetFirst = swipeVertical ? fixedFirstYOffset : fixedFirstXOffset;
+        float offsetLast = swipeVertical ? fixedLastYOffset : fixedLastXOffset;
 
-        int firstLayoutIndex = pdfView.pdfFile.getRowLayoutIndexAtOffset(offsetFirst, pdfView.getZoom());
-        int lastLayoutIndex = pdfView.pdfFile.getRowLayoutIndexAtOffset(offsetLast, pdfView.getZoom());
+        int firstLayoutIndex = layout.getRowLayoutIndexAtOffset(offsetFirst, zoom);
+        int lastLayoutIndex = layout.getRowLayoutIndexAtOffset(offsetLast, zoom);
         if (lastLayoutIndex < firstLayoutIndex) {
             int swap = firstLayoutIndex;
             firstLayoutIndex = lastLayoutIndex;
@@ -138,9 +218,9 @@ class PagesLoader {
         List<RenderRange> renderRanges = new LinkedList<>();
 
         for (int layoutIndex = firstLayoutIndex; layoutIndex <= lastLayoutIndex; layoutIndex++) {
-            int rowIndex = pdfView.pdfFile.getRowAtLayoutIndex(layoutIndex);
-            int rowFirstPage = pdfView.pdfFile.getRowFirstPage(rowIndex);
-            for (int member = 0; member < pdfView.pdfFile.getPagesInRow(rowIndex); member++) {
+            int rowIndex = layout.getRowAtLayoutIndex(layoutIndex);
+            int rowFirstPage = layout.getRowFirstPage(rowIndex);
+            for (int member = 0; member < layout.getPagesInRow(rowIndex); member++) {
                 int page = rowFirstPage + member;
                 RenderRange range = new RenderRange();
                 range.page = page;
@@ -153,9 +233,9 @@ class PagesLoader {
                         pageLastXOffset = fixedLastXOffset;
                         pageLastYOffset = fixedLastYOffset;
                     } else {
-                        float pageOffset = pdfView.pdfFile.getPageOffset(page, pdfView.getZoom());
-                        SizeF pageSize = pdfView.pdfFile.getScaledPageSize(page, pdfView.getZoom());
-                        if (pdfView.isSwipeVertical()) {
+                        float pageOffset = layout.getPageOffset(page, zoom);
+                        SizeF pageSize = layout.getScaledPageSize(page, zoom);
+                        if (swipeVertical) {
                             pageLastXOffset = fixedLastXOffset;
                             pageLastYOffset = pageOffset + pageSize.getHeight();
                         } else {
@@ -164,9 +244,9 @@ class PagesLoader {
                         }
                     }
                 } else if (layoutIndex == lastLayoutIndex) {
-                    float pageOffset = pdfView.pdfFile.getPageOffset(page, pdfView.getZoom());
+                    float pageOffset = layout.getPageOffset(page, zoom);
 
-                    if (pdfView.isSwipeVertical()) {
+                    if (swipeVertical) {
                         pageFirstXOffset = fixedFirstXOffset;
                         pageFirstYOffset = pageOffset;
                     } else {
@@ -178,9 +258,9 @@ class PagesLoader {
                     pageLastYOffset = fixedLastYOffset;
 
                 } else {
-                    float pageOffset = pdfView.pdfFile.getPageOffset(page, pdfView.getZoom());
-                    SizeF pageSize = pdfView.pdfFile.getScaledPageSize(page, pdfView.getZoom());
-                    if (pdfView.isSwipeVertical()) {
+                    float pageOffset = layout.getPageOffset(page, zoom);
+                    SizeF pageSize = layout.getScaledPageSize(page, zoom);
+                    if (swipeVertical) {
                         pageFirstXOffset = fixedFirstXOffset;
                         pageFirstYOffset = pageOffset;
 
@@ -195,33 +275,24 @@ class PagesLoader {
                     }
                 }
 
-                getPageColsRows(range.gridSize, range.page); // get the page's grid size that rows and cols
-                SizeF scaledPageSize = pdfView.pdfFile.getScaledPageSize(range.page, pdfView.getZoom());
+                getPageColsRows(layout, zoom, range.gridSize, range.page);
+                SizeF scaledPageSize = layout.getScaledPageSize(range.page, zoom);
                 float rowHeight = scaledPageSize.getHeight() / range.gridSize.rows;
                 float colWidth = scaledPageSize.getWidth() / range.gridSize.cols;
 
+                float secondaryOffset = layout.getSecondaryPageOffset(page, zoom);
 
-                // get the page offset int the whole file
-                // ---------------------------------------
-                // |            |           |            |
-                // |<--offset-->|   (page)  |<--offset-->|
-                // |            |           |            |
-                // |            |           |            |
-                // ---------------------------------------
-                float secondaryOffset = pdfView.pdfFile.getSecondaryPageOffset(page, pdfView.getZoom());
-
-                // calculate the row,col of the point in the leftTop and rightBottom
-                if (pdfView.isSwipeVertical()) {
-                    range.leftTop.row = MathUtils.floor(Math.abs(pageFirstYOffset - pdfView.pdfFile.getPageOffset(range.page, pdfView.getZoom())) / rowHeight);
+                if (swipeVertical) {
+                    range.leftTop.row = MathUtils.floor(Math.abs(pageFirstYOffset - layout.getPageOffset(range.page, zoom)) / rowHeight);
                     range.leftTop.col = MathUtils.floor(MathUtils.min(pageFirstXOffset - secondaryOffset, 0) / colWidth);
 
-                    range.rightBottom.row = MathUtils.ceil(Math.abs(pageLastYOffset - pdfView.pdfFile.getPageOffset(range.page, pdfView.getZoom())) / rowHeight);
+                    range.rightBottom.row = MathUtils.ceil(Math.abs(pageLastYOffset - layout.getPageOffset(range.page, zoom)) / rowHeight);
                     range.rightBottom.col = MathUtils.floor(MathUtils.min(pageLastXOffset - secondaryOffset, 0) / colWidth);
                 } else {
-                    range.leftTop.col = MathUtils.floor(Math.abs(pageFirstXOffset - pdfView.pdfFile.getPageOffset(range.page, pdfView.getZoom())) / colWidth);
+                    range.leftTop.col = MathUtils.floor(Math.abs(pageFirstXOffset - layout.getPageOffset(range.page, zoom)) / colWidth);
                     range.leftTop.row = MathUtils.floor(MathUtils.min(pageFirstYOffset - secondaryOffset, 0) / rowHeight);
 
-                    range.rightBottom.col = MathUtils.floor(Math.abs(pageLastXOffset - pdfView.pdfFile.getPageOffset(range.page, pdfView.getZoom())) / colWidth);
+                    range.rightBottom.col = MathUtils.floor(Math.abs(pageLastXOffset - layout.getPageOffset(range.page, zoom)) / colWidth);
                     range.rightBottom.row = MathUtils.floor(MathUtils.min(pageLastYOffset - secondaryOffset, 0) / rowHeight);
                 }
 
@@ -233,6 +304,7 @@ class PagesLoader {
     }
 
     private void loadVisible() {
+        debugBeginPass();
         int parts = 0;
         float scaledPreloadOffset = preloadOffset;
         float firstXOffset = -xOffset + scaledPreloadOffset;
@@ -279,23 +351,30 @@ class PagesLoader {
         float relWidth = pageRelativePartWidth;
         float relHeight = pageRelativePartHeight;
 
-        float renderWidth = partRenderWidth;
-        float renderHeight = partRenderHeight;
         if (relX + relWidth > 1) {
             relWidth = 1 - relX;
         }
         if (relY + relHeight > 1) {
             relHeight = 1 - relY;
         }
-        renderWidth *= relWidth;
-        renderHeight *= relHeight;
-        RectF pageRelativeBounds = new RectF(relX, relY, relX + relWidth, relY + relHeight);
+        float relRight = relX + relWidth;
+        float relBottom = relY + relHeight;
+        SizeF pageSize = pdfView.pdfFile.getPageSize(page);
+        float zoom = pdfView.getZoom();
+        float renderWidth = tilePixelSpan(relX, relRight, pageSize.getWidth(), zoom);
+        float renderHeight = tilePixelSpan(relY, relBottom, pageSize.getHeight(), zoom);
+        RectF pageRelativeBounds = new RectF();
+        pageRelativeBounds.left = relX;
+        pageRelativeBounds.top = relY;
+        pageRelativeBounds.right = relRight;
+        pageRelativeBounds.bottom = relBottom;
 
         if (renderWidth > 0 && renderHeight > 0) {
-            if (!pdfView.cacheManager.upPartIfContained(page, pageRelativeBounds, cacheOrder)) {
+            debugRecordCell(page, pageRelativeBounds);
+            if (!pdfView.cacheManager.upPartIfContained(page, pageRelativeBounds, cacheOrder,
+                    Math.round(renderWidth), Math.round(renderHeight))) {
                 pdfView.renderScheduler.submit(RenderTask.tile(page,
-                        pageRelativeBounds.left, pageRelativeBounds.top,
-                        pageRelativeBounds.right, pageRelativeBounds.bottom,
+                        relX, relY, relRight, relBottom,
                         renderWidth, renderHeight, false, cacheOrder,
                         pdfView.isBestQuality(), pdfView.isAnnotationRendering()));
             }
@@ -319,7 +398,8 @@ class PagesLoader {
         loadVisible();
     }
 
-    void loadViewportSnapshot() {
+    void loadViewportSnapshot(boolean zoomingIn, float focusX, float focusY) {
+        debugBeginPass();
         xOffset = -MathUtils.max(pdfView.getCurrentXOffset(), 0);
         yOffset = -MathUtils.max(pdfView.getCurrentYOffset(), 0);
         float firstXOffset = -xOffset + preloadOffset;
@@ -327,30 +407,81 @@ class PagesLoader {
         float firstYOffset = -yOffset + preloadOffset;
         float lastYOffset = -yOffset - pdfView.getHeight() - preloadOffset;
 
+        RectF reveal = new RectF();
+        if (!zoomingIn) {
+            nextZoomOutReveal(reveal, focusX, focusY);
+        }
+
         for (RenderRange range : getRenderRangeList(firstXOffset, firstYOffset, lastXOffset, lastYOffset)) {
             loadPreview(range.page);
-            loadSnapshotPart(range);
+            loadSnapshotPart(range, zoomingIn, reveal);
         }
     }
 
-    private void loadSnapshotPart(RenderRange range) {
-        calculatePartSize(range.gridSize);
-        float relLeft = range.leftTop.col * pageRelativePartWidth;
-        float relTop = range.leftTop.row * pageRelativePartHeight;
-        float relRight = Math.min((range.rightBottom.col + 1) * pageRelativePartWidth, 1f);
-        float relBottom = Math.min((range.rightBottom.row + 1) * pageRelativePartHeight, 1f);
+    private void nextZoomOutReveal(RectF reveal, float focusX, float focusY) {
+        float step = Constants.Pinch.RENDER_DURING_SCALE_STEP;
+        int viewWidth = pdfView.getWidth();
+        int viewHeight = pdfView.getHeight();
+        float nextZoom = pdfView.getZoom() / step;
+        boolean vertical = pdfView.isSwipeVertical();
+        float xOffset = pdfView.getCurrentXOffset();
+        float yOffset = pdfView.getCurrentYOffset();
+        float pivotX = Math.max(0f, Math.min(viewWidth, focusX));
+        float pivotY = Math.max(0f, Math.min(viewHeight, focusY));
+        float nextXOffset = ViewportMath.clampTargetXOffset(pdfView.pdfFile, viewWidth, viewHeight, nextZoom, vertical,
+                zoomOutOffset(xOffset, pivotX, step));
+        float nextYOffset = ViewportMath.clampTargetYOffset(pdfView.pdfFile, viewWidth, viewHeight, nextZoom, vertical,
+                zoomOutOffset(yOffset, pivotY, step));
+        reveal.left = revealBefore(xOffset, nextXOffset, step);
+        reveal.top = revealBefore(yOffset, nextYOffset, step);
+        reveal.right = revealAfter(xOffset, nextXOffset, viewWidth, step);
+        reveal.bottom = revealAfter(yOffset, nextYOffset, viewHeight, step);
+    }
 
-        float renderWidth = partRenderWidth * (relRight - relLeft);
-        float renderHeight = partRenderHeight * (relBottom - relTop);
+    static float zoomOutOffset(float offset, float pivot, float step) {
+        return pivot + (offset - pivot) / step;
+    }
+
+    static float revealBefore(float offset, float nextOffset, float step) {
+        return Math.max(0f, step * nextOffset - offset);
+    }
+
+    static float revealAfter(float offset, float nextOffset, float viewLength, float step) {
+        return Math.max(0f, offset + step * (viewLength - nextOffset) - viewLength);
+    }
+
+    private void loadSnapshotPart(RenderRange range, boolean zoomingIn, RectF reveal) {
+        SizeF pageSize = pdfView.pdfFile.getPageSize(range.page);
+        float zoom = pdfView.getZoom();
+        RectF pageRelativeBounds = new RectF();
+        float pageOffset = pdfView.pdfFile.getPageOffset(range.page, zoom);
+        float secondaryOffset = pdfView.pdfFile.getSecondaryPageOffset(range.page, zoom);
+        boolean vertical = pdfView.isSwipeVertical();
+        float viewWidth = pdfView.getWidth();
+        float viewHeight = pdfView.getHeight();
+        visiblePageBounds(pageRelativeBounds,
+                pdfView.getCurrentXOffset() + (vertical ? secondaryOffset : pageOffset),
+                pdfView.getCurrentYOffset() + (vertical ? pageOffset : secondaryOffset),
+                pageSize.getWidth() * zoom, pageSize.getHeight() * zoom,
+                viewWidth, viewHeight,
+                preloadOffset + reveal.left, preloadOffset + reveal.top,
+                preloadOffset + reveal.right, preloadOffset + reveal.bottom);
+        float renderScale = zoomingIn ? Constants.Pinch.SCALE_IN_HEADROOM : 1f;
+        float renderWidth = tilePixelSpan(pageRelativeBounds.left, pageRelativeBounds.right, pageSize.getWidth(), zoom * renderScale);
+        float renderHeight = tilePixelSpan(pageRelativeBounds.top, pageRelativeBounds.bottom, pageSize.getHeight(), zoom * renderScale);
         if (renderWidth <= 0 || renderHeight <= 0) {
             return;
         }
+        if (!zoomingIn && pdfView.cacheManager.coversAtScale(range.page, pageRelativeBounds,
+                pageSize.getWidth() * zoom, pageSize.getHeight() * zoom)) {
+            return;
+        }
 
-        RectF pageRelativeBounds = new RectF(relLeft, relTop, relRight, relBottom);
-        if (!pdfView.cacheManager.upPartIfContained(range.page, pageRelativeBounds, cacheOrder)) {
+        debugRecordCell(range.page, pageRelativeBounds);
+        if (!pdfView.cacheManager.upPartIfContained(range.page, pageRelativeBounds, cacheOrder,
+                Math.round(renderWidth), Math.round(renderHeight))) {
             pdfView.renderScheduler.submit(RenderTask.tile(range.page,
-                    pageRelativeBounds.left, pageRelativeBounds.top,
-                    pageRelativeBounds.right, pageRelativeBounds.bottom,
+                    pageRelativeBounds.left, pageRelativeBounds.top, pageRelativeBounds.right, pageRelativeBounds.bottom,
                     renderWidth, renderHeight, true, cacheOrder,
                     pdfView.isBestQuality(), pdfView.isAnnotationRendering()));
         }

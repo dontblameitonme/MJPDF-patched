@@ -10,27 +10,35 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import com.github.barteksc.pdfviewer.PDFView
 import com.gitlab.mudlej.MjPdfReader.pdf.PDF
+import com.gitlab.mudlej.MjPdfReader.data.annotation.PendingAnnotationChanges
 import com.gitlab.mudlej.MjPdfReader.data.annotation.SourceKey
 import com.gitlab.mudlej.MjPdfReader.pdf.ReadingDirection
+import com.gitlab.mudlej.MjPdfReader.ui.reader.actions.SaveCopyHandoff
 import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.SaveOutcome
+import com.gitlab.mudlej.MjPdfReader.ui.reader.controls.FullscreenMemoryEntry
 
 class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
 
     val doc = DocumentState()
 
+    @Volatile
     var currentLoadToken = 0L
         private set
     var pendingViewState: PDFView.ViewState? = null
+    var revalidateDocumentOnLoad = false
     var cropMarginsEnabled = false
 
     private var positionPersistSuppressed = false
     private var positionPersistSuppressedAtPage = 0
 
     // Session scoped by design. Do not add these to the saved state.
-    // The rotation lock must not survive an app restart.
+    // The rotation lock must not survive an app restart unless the user taps Restore on the fullscreen bar.
     var userOrientationLock = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     var orientationDocId: String? = null
     var isFullScreenToggled = false
+    var zoomLocked = false
+    var horizontalSwipeLocked = false
+    val fullscreenMemoryEntry = FullscreenMemoryEntry()
     var incognito = false
     var pendingIncognitoNotice: Boolean? = null
     var isBrightnessClicked = false
@@ -40,7 +48,14 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
     var loadedAnnotationDocumentUri: Uri? = null
     var annotationSaveDestinationUri: Uri? = null
     var annotationSaveDestinationDurable = false
+    val pendingAnnotationChanges = PendingAnnotationChanges()
     var hasUnsavedAnnotations = false
+        set(value) {
+            field = value
+            if (!value) pendingAnnotationChanges.reset()
+        }
+    var hasRecoverableUnsavedAnnotations = false
+    var hasUnrecoverableUnsavedAnnotations = false
     var isSavingAnnotations = false
     val sessionOwnedAnnotationKeys = mutableSetOf<String>()
     var onSaveComplete: ((SaveOutcome) -> Unit)? = null
@@ -57,8 +72,12 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
     var pendingRelocate: PendingRelocate? = null
     var pendingPostSaveAction: PostSaveAction? = null
     var pendingPostSaveActionUri: Uri? = null
+    var pendingDownloadUrl: String? = null
     var pendingAnnotationSourceUri: Uri? = null
     var pendingAnnotationDestinationIsCopy = false
+    var saveCopySourceUri: Uri? = null
+    var saveCopyLoadToken: Long? = null
+    val saveCopyHandoff = SaveCopyHandoff()
     var alwaysHideMarginsAtSettingsOpen: Boolean? = null
 
     init {
@@ -100,6 +119,7 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
 
     fun beginNewDocument(uri: Uri, cropMarginsDefault: Boolean) {
         currentLoadToken++
+        revalidateDocumentOnLoad = false
         doc.uri = uri
         doc.fileHash = null
         doc.pageNumber = 0
@@ -107,6 +127,7 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
         doc.pageRangeStart = 0
         doc.pageRangeEnd = 0
         doc.autoScrollSpeed = null
+        doc.readingDirectionResolved = false
         doc.readingDirectionOverride = null
         doc.detectedReadingDirection = null
         doc.effectiveReadingDirection = ReadingDirection.LEFT_TO_RIGHT
@@ -126,6 +147,8 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
         annotationSaveDestinationUri = null
         annotationSaveDestinationDurable = false
         hasUnsavedAnnotations = false
+        hasRecoverableUnsavedAnnotations = false
+        hasUnrecoverableUnsavedAnnotations = false
         isSavingAnnotations = false
     }
 
@@ -137,8 +160,10 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
         val out = Bundle()
         out.putParcelable(PDF.uriKey, doc.uri)
         out.putString(PDF.fileHashKey, doc.fileHash)
+        out.putBoolean(KEY_REVALIDATE_DOCUMENT, revalidateDocumentOnLoad)
         out.putInt(PDF.pageNumberKey, doc.pageNumber)
         out.putString(PDF.passwordKey, doc.password)
+        out.putBoolean(KEY_READING_DIRECTION_RESOLVED, doc.readingDirectionResolved)
         out.putString(PDF.readingDirectionOverrideKey, doc.readingDirectionOverride?.id)
         out.putString(PDF.detectedReadingDirectionKey, doc.detectedReadingDirection?.id)
         out.putString(PDF.effectiveReadingDirectionKey, doc.effectiveReadingDirection.id)
@@ -157,8 +182,10 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
             out.putInt(PDF.viewStatePagesPerRowKey, viewState.pagesPerRow)
             out.putBoolean(PDF.viewStateFirstPageAloneKey, viewState.firstPageAlone)
         }
-        out.putBoolean(PDF.hasUnsavedAnnotationsKey, hasUnsavedAnnotations)
-        out.putStringArrayList(PDF.sessionOwnedAnnotationKeysKey, ArrayList(sessionOwnedAnnotationKeys))
+        if (hasRecoverableUnsavedAnnotations) {
+            out.putBoolean(PDF.hasUnsavedAnnotationsKey, hasUnsavedAnnotations)
+            out.putStringArrayList(PDF.sessionOwnedAnnotationKeysKey, ArrayList(sessionOwnedAnnotationKeys))
+        }
         out.putParcelable(KEY_LOADED_ANNOTATION_URI, loadedAnnotationDocumentUri)
         val signatureRect = pendingSignatureRect
         if (signatureRect != null && pendingSignaturePage >= 0) {
@@ -177,8 +204,10 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
         }
         out.putString(KEY_POST_SAVE_ACTION, pendingPostSaveAction?.name)
         out.putParcelable(KEY_POST_SAVE_URI, pendingPostSaveActionUri)
+        out.putString(KEY_PENDING_DOWNLOAD_URL, pendingDownloadUrl)
         out.putParcelable(KEY_ANNOTATION_SOURCE_URI, pendingAnnotationSourceUri)
         out.putBoolean(KEY_ANNOTATION_DESTINATION_COPY, pendingAnnotationDestinationIsCopy)
+        out.putParcelable(KEY_SAVE_COPY_SOURCE_URI, saveCopySourceUri)
         alwaysHideMarginsAtSettingsOpen?.let { out.putBoolean(KEY_MARGINS_BASELINE, it) }
         return out
     }
@@ -186,8 +215,10 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
     private fun restoreState(saved: Bundle) {
         doc.uri = saved.getParcelable(PDF.uriKey)
         doc.fileHash = saved.getString(PDF.fileHashKey)
+        revalidateDocumentOnLoad = saved.getBoolean(KEY_REVALIDATE_DOCUMENT, false)
         doc.pageNumber = saved.getInt(PDF.pageNumberKey)
         doc.password = saved.getString(PDF.passwordKey)
+        doc.readingDirectionResolved = saved.getBoolean(KEY_READING_DIRECTION_RESOLVED, false)
         doc.readingDirectionOverride = ReadingDirection.fromOverrideId(
             saved.getString(PDF.readingDirectionOverrideKey),
         )
@@ -216,6 +247,8 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
         saved.getStringArrayList(PDF.sessionOwnedAnnotationKeysKey)?.let(sessionOwnedAnnotationKeys::addAll)
         if (saved.getBoolean(PDF.hasUnsavedAnnotationsKey, false)) {
             hasUnsavedAnnotations = true
+            hasRecoverableUnsavedAnnotations = true
+            pendingAnnotationChanges.markUnknown()
             doc.uri?.let { sessionOwnedAnnotationKeys.add(SourceKey.of(it)) }
         }
         if (saved.getBoolean(KEY_SIGNATURE_PENDING, false)) {
@@ -234,14 +267,18 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
             PostSaveAction.entries.firstOrNull { it.name == name }
         }
         pendingPostSaveActionUri = saved.getParcelable(KEY_POST_SAVE_URI)
+        pendingDownloadUrl = saved.getString(KEY_PENDING_DOWNLOAD_URL)
         pendingAnnotationSourceUri = saved.getParcelable(KEY_ANNOTATION_SOURCE_URI)
         pendingAnnotationDestinationIsCopy = saved.getBoolean(KEY_ANNOTATION_DESTINATION_COPY, false)
+        saveCopySourceUri = saved.getParcelable(KEY_SAVE_COPY_SOURCE_URI)
         if (saved.containsKey(KEY_MARGINS_BASELINE)) {
             alwaysHideMarginsAtSettingsOpen = saved.getBoolean(KEY_MARGINS_BASELINE)
         }
     }
 
     private companion object {
+        const val KEY_READING_DIRECTION_RESOLVED = "readingDirectionResolved"
+        const val KEY_REVALIDATE_DOCUMENT = "revalidateDocumentOnLoad"
         const val STATE_KEY = "readerViewModelState"
         const val KEY_LOADED_ANNOTATION_URI = "loadedAnnotationDocumentUri"
         const val KEY_SIGNATURE_PENDING = "signaturePlacementPending"
@@ -253,8 +290,10 @@ class ReaderViewModel(state: SavedStateHandle) : ViewModel() {
         const val KEY_RELOCATE_HASH = "relocatePendingHash"
         const val KEY_POST_SAVE_ACTION = "pendingPostSaveAction"
         const val KEY_POST_SAVE_URI = "pendingPostSaveActionUri"
+        const val KEY_PENDING_DOWNLOAD_URL = "pendingDownloadUrl"
         const val KEY_ANNOTATION_SOURCE_URI = "pendingAnnotationSourceUri"
         const val KEY_ANNOTATION_DESTINATION_COPY = "pendingAnnotationDestinationIsCopy"
+        const val KEY_SAVE_COPY_SOURCE_URI = "saveCopySourceUri"
         const val KEY_MARGINS_BASELINE = "alwaysHideMarginsAtSettingsOpen"
     }
 }

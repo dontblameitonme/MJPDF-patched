@@ -2,61 +2,75 @@
 
 package com.gitlab.mudlej.MjPdfReader.core.ui
 
-import android.content.res.ColorStateList
+import android.content.Context
+import android.view.ContextThemeWrapper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.StringRes
+import androidx.annotation.StyleRes
 import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.google.android.material.color.MaterialColors
-import com.google.android.material.shape.MaterialShapeDrawable
-import com.google.android.material.shape.ShapeAppearanceModel
+import com.gitlab.mudlej.MjPdfReader.R
 import com.google.android.material.snackbar.Snackbar
 
 object AppSnackbar {
+
+    fun interface ReturningBar {
+        fun bringBack()
+    }
 
     fun make(view: View, @StringRes resId: Int, duration: Int): Snackbar {
         return make(view, view.resources.getText(resId), duration)
     }
 
     fun make(view: View, text: CharSequence, duration: Int): Snackbar {
-        return Snackbar.make(view.context, view, text, duration).also { applyCardStyle(it, view) }
+        return make(view.context, view, text, duration)
     }
 
-    private fun applyCardStyle(snackbar: Snackbar, anchor: View) {
-        val view = snackbar.view
-        val density = view.resources.displayMetrics.density
-        val backgroundColor = MaterialColors.getColor(view, com.google.android.material.R.attr.colorSurfaceContainerHigh)
-        val outlineColor = MaterialColors.getColor(view, com.google.android.material.R.attr.colorOutlineVariant)
-        val textColor = MaterialColors.getColor(view, com.google.android.material.R.attr.colorOnSurface)
-        val actionColor = MaterialColors.getColor(view, androidx.appcompat.R.attr.colorPrimary)
+    fun make(view: View, text: CharSequence, duration: Int, @StyleRes themeOverlay: Int): Snackbar {
+        return make(ContextThemeWrapper(view.context, themeOverlay), view, text, duration)
+    }
 
-        view.background = MaterialShapeDrawable(
-            ShapeAppearanceModel.builder().setAllCornerSizes(16 * density).build()
-        ).apply {
-            fillColor = ColorStateList.valueOf(backgroundColor)
-            strokeColor = ColorStateList.valueOf(outlineColor)
-            strokeWidth = density
+    private fun make(context: Context, view: View, text: CharSequence, duration: Int): Snackbar {
+        return Snackbar.make(context, view, text, duration).also {
+            placeAboveSystemBars(it, view)
+            bringBackReturningBarAfter(it, view)
         }
-        view.backgroundTintList = ColorStateList.valueOf(backgroundColor)
-        ViewCompat.setElevation(view, 6 * density)
+    }
+
+    fun setReturningBar(anchor: View, bar: ReturningBar?) {
+        anchor.rootView.setTag(R.id.app_snackbar_returning_bar, bar)
+    }
+
+    private fun bringBackReturningBarAfter(snackbar: Snackbar, anchor: View) {
+        val bar = anchor.rootView.getTag(R.id.app_snackbar_returning_bar) as? ReturningBar ?: return
+        snackbar.addCallback(object : Snackbar.Callback() {
+            override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
+                if (event != DISMISS_EVENT_CONSECUTIVE) {
+                    bar.bringBack()
+                }
+            }
+        })
+    }
+
+    private fun placeAboveSystemBars(snackbar: Snackbar, anchor: View) {
+        val view = snackbar.view
+        val resources = view.resources
         ViewCompat.setOnApplyWindowInsetsListener(view) { _, insets -> insets }
         (view.layoutParams as? ViewGroup.MarginLayoutParams)?.let { params ->
-            val margin = (16 * density).toInt()
+            val margin = resources.getDimensionPixelSize(R.dimen.snackbar_margin)
             params.setMargins(margin, margin, margin, margin + systemBarOverlap(anchor))
             view.layoutParams = params
         }
-        val extraVerticalPadding = (6 * density).toInt()
+        val extraVerticalPadding = resources.getDimensionPixelSize(R.dimen.snackbar_extra_padding_vertical)
         view.setPadding(
             view.paddingLeft,
             view.paddingTop + extraVerticalPadding,
             view.paddingRight,
             view.paddingBottom + extraVerticalPadding,
         )
-        snackbar.setTextColor(textColor)
-        snackbar.setActionTextColor(actionColor)
     }
 
     private fun systemBarOverlap(anchor: View): Int {

@@ -12,9 +12,9 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
 
     fun entries(): List<SettingEntry> {
         return listOf(
-            homeEntries(),
             appearanceEntries(),
             readingEntries(),
+            homeEntries(),
             controlEntries(),
             textEntries(),
             highlightingEntries(),
@@ -96,6 +96,24 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
             ) { breadcrumb ->
                 pdfPagesThemePreference(breadcrumb = breadcrumb)
             },
+            colorThemeEntry(),
+            switchEntry(
+                page = SettingsPage.APPEARANCE,
+                titleRes = R.string.keep_image_colors_title,
+                key = Preferences.keepImageColorsInDarkThemeKey,
+                defaultValue = Preferences.keepImageColorsInDarkThemeDefault,
+                summaryRes = R.string.keep_image_colors_summary,
+                keywords = listOf("image", "images", "picture", "photo", "color", "dark", "night", "invert"),
+                sectionRes = R.string.appearance_section_theme,
+            ),
+            SettingEntry(
+                page = SettingsPage.APPEARANCE,
+                titleRes = R.string.page_background_title,
+                keywords = listOf("background", "color", "black", "oled", "amoled", "gray", "theme"),
+                sectionRes = R.string.appearance_section_theme,
+            ) { breadcrumb ->
+                pageBackgroundPreference(breadcrumb)
+            },
 
             switchEntry(
                 page = SettingsPage.APPEARANCE,
@@ -122,6 +140,15 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 key = Preferences.spaceBetweenPagesKey,
                 defaultValue = Preferences.spaceBetweenPagesDefault,
                 keywords = listOf("spacing", "page gap"),
+                sectionRes = R.string.appearance_section_page,
+            ),
+            switchEntry(
+                page = SettingsPage.APPEARANCE,
+                titleRes = R.string.rounded_page_corners,
+                key = Preferences.roundedPageCornersKey,
+                defaultValue = Preferences.roundedPageCornersDefault,
+                summaryRes = R.string.rounded_page_corners_summary,
+                keywords = listOf("round", "corners", "sheet"),
                 sectionRes = R.string.appearance_section_page,
             ),
             switchEntry(
@@ -162,6 +189,7 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 minValue = 10f,
                 maxValue = 500f,
                 keywords = listOf("zoom", "scale", "default", "open", "fit", "percent"),
+                sectionRes = R.string.appearance_section_page,
                 onValueSelected = { preferences.setDefaultZoom(it.roundToInt()) },
             ),
         )
@@ -237,6 +265,15 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 keywords = listOf("page", "scroll", "swipe"),
                 sectionRes = R.string.reading_section_scrolling,
             ),
+            switchEntry(
+                page = SettingsPage.READING,
+                titleRes = R.string.scroll_handle_page_steps_title,
+                key = Preferences.scrollHandlePageStepsKey,
+                defaultValue = Preferences.scrollHandlePageStepsDefault,
+                summaryRes = R.string.scroll_handle_page_steps_summary,
+                keywords = listOf("scroll", "handle", "page", "step", "drag"),
+                sectionRes = R.string.reading_section_scrolling,
+            ),
 
             switchEntry(
                 page = SettingsPage.READING,
@@ -265,6 +302,15 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 keywords = listOf("landscape", "orientation", "rotate"),
                 sectionRes = R.string.reading_section_session,
             ),
+            switchEntry(
+                page = SettingsPage.READING,
+                titleRes = R.string.show_jump_back_popup_title,
+                key = Preferences.showJumpBackPopupKey,
+                defaultValue = Preferences.showJumpBackPopupDefault,
+                summaryRes = R.string.show_jump_back_popup_summary,
+                keywords = listOf("back", "jump", "popup", "snackbar", "table of contents", "link", "return"),
+                sectionRes = R.string.reading_section_session,
+            ),
         )
     }
 
@@ -290,6 +336,15 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 keywords = listOf("toolbar", "app bar", "button", "action"),
                 onActionSelected = preferences::setSecondaryButtonAction,
             ),
+            switchEntry(
+                page = SettingsPage.CUSTOMIZE_CONTROLS,
+                titleRes = R.string.open_full_menu,
+                key = Preferences.openFullMenuKey,
+                defaultValue = Preferences.openFullMenuDefault,
+                summaryRes = R.string.open_full_menu_summary,
+                keywords = listOf("menu", "actions", "more", "full"),
+            ),
+            shortMenuActionsEntry(),
             shortcutBarEntry(),
             fullScreenButtonsEntry(),
             switchEntry(
@@ -316,6 +371,27 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 summaryRes = R.string.auto_full_screen_summary,
                 keywords = listOf("fullscreen", "startup", "open"),
             ),
+            SettingEntry(
+                page = SettingsPage.CUSTOMIZE_CONTROLS,
+                titleRes = R.string.remember_fullscreen_settings,
+                summaryRes = R.string.remember_fullscreen_settings_summary,
+                keywords = listOf("fullscreen", "restore", "zoom lock", "horizontal lock", "rotation", "brightness"),
+            ) { breadcrumb ->
+                switchPreference(
+                    titleRes = R.string.remember_fullscreen_settings,
+                    key = Preferences.rememberFullscreenSettingsKey,
+                    defaultValue = Preferences.rememberFullscreenSettingsDefault,
+                    summaryRes = R.string.remember_fullscreen_settings_summary,
+                    breadcrumb = breadcrumb,
+                ).apply {
+                    setOnPreferenceChangeListener { _, newValue ->
+                        if (newValue == false) {
+                            preferences.clearSavedFullscreenSettings()
+                        }
+                        true
+                    }
+                }
+            },
             SettingEntry(
                 page = SettingsPage.CUSTOMIZE_CONTROLS,
                 titleRes = R.string.hide_delay_title,
@@ -361,6 +437,17 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 summaryRes = R.string.search_zoom_to_result_summary,
                 keywords = listOf("search", "zoom", "result", "navigate"),
             ),
+            SettingEntry(
+                page = SettingsPage.TEXT,
+                titleRes = R.string.web_search_engine_title,
+                summaryRes = R.string.web_search_engine_summary,
+                keywords = listOf(
+                    "web", "search", "engine", "google", "duckduckgo", "bing",
+                    "startpage", "brave", "browser", "custom", "url",
+                ),
+            ) { breadcrumb ->
+                webSearchEnginePreference(breadcrumb)
+            },
         )
     }
 
@@ -373,6 +460,14 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 keywords = listOf("highlight", "color", "colors", "palette", "strip"),
             ) { breadcrumb ->
                 highlightColorsPreference(breadcrumb = breadcrumb)
+            },
+            SettingEntry(
+                page = SettingsPage.HIGHLIGHTING,
+                titleRes = R.string.highlight_author_title,
+                summaryRes = R.string.highlight_author_summary,
+                keywords = listOf("author", "name", "highlight", "note", "annotation"),
+            ) { breadcrumb ->
+                highlightAuthorPreference(breadcrumb)
             },
             switchEntry(
                 page = SettingsPage.HIGHLIGHTING,
@@ -395,6 +490,14 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
                 sectionRes = R.string.translation_section_translation,
             ) { breadcrumb ->
                 translationModePreference(breadcrumb)
+            },
+            SettingEntry(
+                page = SettingsPage.TRANSLATION,
+                titleRes = R.string.translation_app_title,
+                keywords = listOf("translate", "translation", "app", "apps", "default", "always", "ask"),
+                sectionRes = R.string.translation_section_translation,
+            ) { breadcrumb ->
+                translationAppPreference(breadcrumb)
             },
             SettingEntry(
                 page = SettingsPage.TRANSLATION,
@@ -621,6 +724,28 @@ internal class SettingsEntryProvider(private val preferences: Preferences) {
         }
     }
 
+    private fun colorThemeEntry(): SettingEntry {
+        return SettingEntry(
+            page = SettingsPage.APPEARANCE,
+            titleRes = R.string.color_theme_title,
+            keywords = listOf("ui", "theme", "color", "colour", "palette", "dynamic", "material", "accent"),
+            sectionRes = R.string.appearance_section_theme,
+        ) { breadcrumb ->
+            colorThemePreference(breadcrumb = breadcrumb)
+        }
+    }
+
+    private fun shortMenuActionsEntry(): SettingEntry {
+        return SettingEntry(
+            page = SettingsPage.CUSTOMIZE_CONTROLS,
+            titleRes = R.string.reader_menu_actions,
+            summaryRes = R.string.reader_menu_actions_summary,
+            keywords = listOf("menu", "short", "quick", "actions", "more", "buttons"),
+        ) { breadcrumb ->
+            shortMenuActionsPreference(breadcrumb = breadcrumb)
+        }
+    }
+
     private fun shortcutBarEntry(): SettingEntry {
         return SettingEntry(
             page = SettingsPage.CUSTOMIZE_CONTROLS,
@@ -730,6 +855,7 @@ private fun floatPreferenceEntry(
     minValue: Float,
     maxValue: Float,
     keywords: List<String>,
+    @StringRes sectionRes: Int? = null,
     onValueSelected: (Float) -> Unit,
 ): SettingEntry {
     return SettingEntry(
@@ -737,6 +863,7 @@ private fun floatPreferenceEntry(
         titleRes = titleRes,
         summaryRes = summaryRes,
         keywords = keywords,
+        sectionRes = sectionRes,
     ) { breadcrumb ->
         floatPreference(
             titleRes = titleRes,

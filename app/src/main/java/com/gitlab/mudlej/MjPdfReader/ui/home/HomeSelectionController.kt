@@ -5,11 +5,8 @@ package com.gitlab.mudlej.MjPdfReader.ui.home
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
-import android.view.ViewGroup
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.view.ActionMode
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import com.gitlab.mudlej.MjPdfReader.R
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityHomeBinding
 
@@ -30,7 +27,10 @@ class HomeSelectionController(
     private var toolbarActive = false
     private var context = SelectionContext.LIBRARY
 
-    val selectedHashes = mutableSetOf<String>()
+    private val keys = mutableSetOf<String>()
+
+    val selectedKeys: Set<String>
+        get() = keys.toSet()
 
     val active: Boolean
         get() = actionMode != null || toolbarActive
@@ -42,15 +42,6 @@ class HomeSelectionController(
         binding.selectionToolbar.inflateMenu(R.menu.home_action_mode)
         binding.selectionToolbar.setNavigationOnClickListener { finish() }
         binding.selectionToolbar.setOnMenuItemClickListener { item -> handleAction(item) }
-        ViewCompat.setOnApplyWindowInsetsListener(binding.selectionToolbar) { view, insets ->
-            val topInset = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-            val params = view.layoutParams as ViewGroup.MarginLayoutParams
-            if (params.topMargin != topInset) {
-                params.topMargin = topInset
-                view.layoutParams = params
-            }
-            insets
-        }
     }
 
     fun begin(item: HomeItem): Boolean {
@@ -58,7 +49,7 @@ class HomeSelectionController(
             toggle(item)
             return true
         }
-        selectedHashes.add(item.hash)
+        keys.add(item.stableKey)
         context = currentContext()
         if (context == SelectionContext.SEARCH) {
             actionMode = activity.startSupportActionMode(actionModeCallback)
@@ -71,10 +62,10 @@ class HomeSelectionController(
     }
 
     fun toggle(item: HomeItem) {
-        if (!selectedHashes.remove(item.hash)) {
-            selectedHashes.add(item.hash)
+        if (!keys.remove(item.stableKey)) {
+            keys.add(item.stableKey)
         }
-        if (selectedHashes.isEmpty()) {
+        if (keys.isEmpty()) {
             finish()
             return
         }
@@ -93,7 +84,7 @@ class HomeSelectionController(
     private fun showSelectionToolbar() {
         applyContextVisibility(binding.selectionToolbar.menu)
         toolbarActive = true
-        binding.searchBar.visibility = View.GONE
+        binding.searchBar.visibility = View.INVISIBLE
         binding.selectionToolbar.visibility = View.VISIBLE
     }
 
@@ -104,7 +95,7 @@ class HomeSelectionController(
     }
 
     private fun endSelection() {
-        selectedHashes.clear()
+        keys.clear()
         onSelectionChanged()
     }
 
@@ -116,7 +107,7 @@ class HomeSelectionController(
     }
 
     private fun updateTitle() {
-        val title = activity.getString(R.string.home_selected_count, selectedHashes.size)
+        val title = activity.getString(R.string.home_selected_count, keys.size)
         actionMode?.title = title
         if (toolbarActive) {
             binding.selectionToolbar.title = title
@@ -124,7 +115,7 @@ class HomeSelectionController(
     }
 
     private fun selectedItems(): List<HomeItem> {
-        return currentItems().filter { it.hash in selectedHashes }
+        return currentItems().filter { it.stableKey in keys }
     }
 
     private fun handleAction(item: MenuItem): Boolean {

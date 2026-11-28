@@ -8,12 +8,12 @@ object ScanScope {
 
     fun normalize(paths: Set<String>): List<String> {
         val cleaned = paths
-            .map { it.trimEnd(File.separatorChar) }
+            .map { if (it == File.separator) it else it.trimEnd(File.separatorChar) }
             .filter { it.isNotBlank() }
             .sortedBy { it.length }
         val kept = mutableListOf<String>()
         for (path in cleaned) {
-            if (kept.none { path == it || path.startsWith("$it${File.separatorChar}") }) {
+            if (!contains(kept, path)) {
                 kept.add(path)
             }
         }
@@ -28,10 +28,18 @@ object ScanScope {
         }
     }
 
-    fun contains(roots: List<String>?, path: String): Boolean {
-        if (roots == null) {
-            return true
-        }
-        return roots.any { path == it || path.startsWith("$it${File.separatorChar}") }
+    fun contains(roots: List<String>?, path: String): Boolean = matcher(roots)(path)
+
+    fun matcher(roots: List<String>?): (String) -> Boolean {
+        if (roots == null) return { true }
+        val prefixes = roots.map { it.trimEnd(File.separatorChar) + File.separatorChar }
+        return { path -> roots.indices.any { path == roots[it] || path.startsWith(prefixes[it]) } }
+    }
+
+    fun newRoots(previous: List<String>?, current: List<String>?): List<String>? {
+        if (previous == null) return emptyList()
+        if (current == null) return null
+        val retained = normalize(previous.toSet())
+        return normalize(current.toSet()).filterNot { contains(retained, it) }
     }
 }

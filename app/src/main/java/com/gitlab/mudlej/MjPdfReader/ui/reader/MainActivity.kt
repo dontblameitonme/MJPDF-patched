@@ -9,30 +9,40 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Point
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.StrictMode
 import android.util.Log
 import android.util.Patterns
+import android.util.TypedValue
+import android.view.Display
 import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
+import androidx.annotation.MainThread
+import androidx.appcompat.app.ActionBar
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
+import androidx.core.widget.TextViewCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.PreferenceManager
 import com.gitlab.mudlej.MjPdfReader.BuildConfig
 import com.gitlab.mudlej.MjPdfReader.R
+import com.github.barteksc.pdfviewer.PDFView
+import com.gitlab.mudlej.MjPdfReader.core.debug.DebugRootDescription
 import com.gitlab.mudlej.MjPdfReader.core.debug.MainThreadStallWatchdog
+import com.gitlab.mudlej.MjPdfReader.core.debug.ReaderDebugStateSource
 import com.gitlab.mudlej.MjPdfReader.core.ui.confirmDialog
 import com.gitlab.mudlej.MjPdfReader.data.*
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityMainBinding
@@ -44,14 +54,16 @@ import com.gitlab.mudlej.MjPdfReader.core.io.pdfShareIntent
 import com.gitlab.mudlej.MjPdfReader.core.io.plainTextShareIntent
 import com.gitlab.mudlej.MjPdfReader.core.io.publicDownloadsCopy
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
-import com.gitlab.mudlej.MjPdfReader.core.ui.ColorUtil
+import com.gitlab.mudlej.MjPdfReader.core.ui.WindowChrome
 import com.gitlab.mudlej.MjPdfReader.core.ui.applyIncognitoNightMode
 import com.gitlab.mudlej.MjPdfReader.core.ui.applyIncognitoOverlay
 import com.gitlab.mudlej.MjPdfReader.core.ui.clearIncognitoNightMode
 import com.gitlab.mudlej.MjPdfReader.core.ui.showOptionalIcons
 import com.gitlab.mudlej.MjPdfReader.pdf.PDF
 import com.gitlab.mudlej.MjPdfReader.pdf.PdfPropertiesSummary
-import com.gitlab.mudlej.MjPdfReader.ui.reader.load.DocumentUnreachableException
+import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.ReaderAnnotationDebug
+import com.gitlab.mudlej.MjPdfReader.ui.reader.load.LoadState
+import com.gitlab.mudlej.MjPdfReader.ui.reader.load.isOnlineDocument
 import com.gitlab.mudlej.MjPdfReader.ui.settings.SettingsActivity
 import com.gitlab.mudlej.MjPdfReader.ui.settings.SettingsPage
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -59,6 +71,7 @@ import com.google.android.material.snackbar.Snackbar
 import com.shockwave.pdfium.PdfPasswordException
 import java.io.File
 import java.io.FileNotFoundException
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -83,6 +96,7 @@ class MainActivity : AppCompatActivity(), ReaderUi {
     private var doubleBackToExitPressedOnce = false
     private var savingProgressVisible = false
     private var taskDescriptionName: String? = null
+    private var pendingRotateCheck: PendingRotateCheck? = null
     private val stallWatchdog by lazy { MainThreadStallWatchdog() }
 
     private val annotationController get() = reader.annotationController
@@ -131,10 +145,14 @@ class MainActivity : AppCompatActivity(), ReaderUi {
             clearIncognitoNightMode()
         }
         super.onCreate(savedInstanceState)
+        if (BuildConfig.DEBUG && intent.getBooleanExtra(DEBUG_PROCESS_BOOTSTRAP_EXTRA, false)) {
+            finishAndRemoveTask()
+            return
+        }
         if (incognito) {
             applyIncognitoOverlay()
         }
-        pref = Preferences(PreferenceManager.getDefaultSharedPreferences(this))
+        pref = Preferences(PreferenceManager.getDefaultSharedPreferences(applicationContext))
 
         if (savedInstanceState == null) {
             vm.incognito = intent.getBooleanExtra(PDF.incognitoKey, false)
@@ -143,12 +161,17 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         setCustomActionBar()
-        ColorUtil.colorize(this, window, supportActionBar)
+        if (vm.isFullScreenToggled) {
+            WindowChrome.enterFullscreen(window, drawUnderCutout = true)
+        } else {
+            WindowChrome.show(this, window, supportActionBar)
+        }
 
         // To avoid FileUriExposedException, (https://stackoverflow.com/questions/38200282/)
         StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
 
         reader = ReaderComposition(this, binding, vm, pref)
+        installReaderDebugState()
         documentLoader.applyTileRenderingPreferences()
 
         openInitialDocument(savedInstanceState)
@@ -156,9 +179,35 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         overrideOnBackButtonPressed()
     }
 
+    private fun installReaderDebugState() {
+        if (!BuildConfig.DEBUG) {
+            return
+        }
+        PDFView.enableDebugState(true)
+        binding.pdfView.attachDebugStateSource(
+            ReaderDebugStateSource(vm, documentLoader, readerHistory),
+        )
+        DebugRootDescription.attachLayoutDirection(binding.root)
+        reader.publishDebugHistory()
+    }
+
+    @MainThread
+    fun annotationDebug(): ReaderAnnotationDebug? {
+        if (!BuildConfig.DEBUG || !::binding.isInitialized || isDestroyed) {
+            return null
+        }
+        return ReaderAnnotationDebug(binding.pdfView, vm, this, annotationController)
+    }
+
     private fun openInitialDocument(savedInstanceState: Bundle?) {
+        var pendingCleartextUri: Uri? = null
+        var interruptedDownload: Uri? = null
         if (savedInstanceState != null) {
             restoreInstanceState(savedInstanceState)
+            pendingCleartextUri = externalIntentUri()
+                ?.takeIf { it.isCleartextHttp() && !isDisplayingUri(it.toString()) }
+            interruptedDownload = vm.pendingDownloadUrl?.takeIf { it != pdf.uri?.toString() }?.let(Uri::parse)
+            vm.pendingDownloadUrl = null
         }
         else {
             val intentUri = intent.data
@@ -175,28 +224,31 @@ class MainActivity : AppCompatActivity(), ReaderUi {
                     reader.pickFile()
                 }
             } else {
-                documentLoader.prepareNewDocument(intentUri)
+                openExternalUri(intentUri)
+                return
             }
         }
 
         displayFromUri(pdf.uri, true)
+        interruptedDownload?.let { displayFromUri(it, true) }
+        pendingCleartextUri?.let(::openExternalUri)
     }
 
     private fun openSharedTextLink(): Boolean {
-        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return false
-        val trimChars = charArrayOf(
-            '<', '>', '(', ')', '[', ']', '{', '}', '"', '\'', '.', ',', ';', ':', '!', '?',
-        )
-        val link = sharedText
-            .split(Regex("\\s+"))
-            .map { it.trim(*trimChars) }
-            .firstOrNull { token ->
-                (token.startsWith("http://", ignoreCase = true)
-                        || token.startsWith("https://", ignoreCase = true))
-                        && Patterns.WEB_URL.matcher(token).matches()
-            } ?: return false
-        displayFromUri(Uri.parse(link), true)
+        val link = sharedTextLink() ?: return false
+        openExternalUri(link)
         return true
+    }
+
+    private fun externalIntentUri(): Uri? = if (intent.action == Intent.ACTION_SEND) {
+        sharedTextLink()
+    } else {
+        intent.data
+    }
+
+    private fun sharedTextLink(): Uri? {
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
+        return sharedTextLink(sharedText) { Patterns.WEB_URL.matcher(it).matches() }?.let(Uri::parse)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -209,7 +261,7 @@ class MainActivity : AppCompatActivity(), ReaderUi {
             }
         } else if (newUri != null) {
             if (!isDisplayingUri(newUri.toString())) {
-                runAfterDirtyAnnotationPrompt(PostSaveAction.DISPLAY_URI, newUri)
+                openExternalUri(newUri)
             }
         } else if (intent.getBooleanExtra(HomeActivity.EXTRA_OPEN_ONLINE_DIALOG, false)) {
             intent.removeExtra(HomeActivity.EXTRA_OPEN_ONLINE_DIALOG)
@@ -218,8 +270,33 @@ class MainActivity : AppCompatActivity(), ReaderUi {
     }
 
     fun isDisplayingUri(uri: String): Boolean {
-        return pdf.uri?.toString() == uri
+        return pdf.uri?.toString() == uri || onlinePdfController.downloadingUrl == uri
     }
+
+    private fun openExternalUri(uri: Uri) {
+        if (uri.isCleartextHttp()) {
+            onlinePdfController.showOpenOnlinePdfDialog(
+                initialUri = uri,
+                onCancel = { clearPendingExternalUri(uri) },
+                onConfirmed = { clearPendingExternalUri(uri) },
+            )
+        } else if (uri.isOnlineDocument()) {
+            displayFromUri(uri, savePassword = true)
+        } else {
+            runAfterDirtyAnnotationPrompt(PostSaveAction.DISPLAY_URI, uri)
+        }
+    }
+
+    private fun clearPendingExternalUri(uri: Uri) {
+        if (externalIntentUri() != uri) return
+        if (intent.action == Intent.ACTION_SEND) {
+            intent.removeExtra(Intent.EXTRA_TEXT)
+        } else {
+            intent.data = null
+        }
+    }
+
+    private fun Uri.isCleartextHttp(): Boolean = scheme.equals("http", ignoreCase = true)
 
     private fun setCustomActionBar() {
         val actionBar = supportActionBar
@@ -233,6 +310,13 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         val customView: View = layoutInflater.inflate(R.layout.actionbar_title, null)
         appTitlePageNumber = customView.findViewById(R.id.actionbarPageNumber)
         appTitle = customView.findViewById(R.id.actionbarTitle)
+        TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+            appTitle,
+            resources.getDimensionPixelSize(R.dimen.top_bar_title_min_text_size),
+            appTitle.textSize.roundToInt(),
+            1,
+            TypedValue.COMPLEX_UNIT_PX,
+        )
         appTitleIncognitoIcon = customView.findViewById(R.id.actionbarIncognitoIcon)
         appTitleIncognitoIcon.visibility = if (vm.incognito) View.VISIBLE else View.GONE
 
@@ -246,7 +330,10 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         appTitlePageNumber.setOnClickListener { titleClickListener() }
 
         // Apply the custom view
-        actionBar?.customView = customView
+        actionBar?.setCustomView(
+            customView,
+            ActionBar.LayoutParams(ActionBar.LayoutParams.MATCH_PARENT, ActionBar.LayoutParams.MATCH_PARENT),
+        )
     }
 
     private fun updateHomeUpIndicator() {
@@ -321,6 +408,7 @@ class MainActivity : AppCompatActivity(), ReaderUi {
             R.string.discard_unsaved_highlights_title,
             getString(R.string.discard_unsaved_highlights_message),
             R.string.discard,
+            destructive = true,
         ) {
             clearUnsavedAnnotationState()
             reloadPdf()
@@ -329,15 +417,30 @@ class MainActivity : AppCompatActivity(), ReaderUi {
 
     fun displayFromUri(uri: Uri?, savePassword: Boolean = false) {
         documentLoader.displayFromUri(uri, savePassword)
+        updatePickFileButtonVisibility()
         if (uri != null) {
             closeOtherReaderWindows()
         }
     }
 
+    internal fun displayDownloadedFile(uri: Uri, file: File): Boolean {
+        val restoring = pdf.uri == uri && documentLoader.state is LoadState.Idle
+        if (!restoring && annotationController.hasUnsavedAnnotations) {
+            hideProgress()
+            runAfterDirtyAnnotationPrompt(PostSaveAction.DISPLAY_URI, uri)
+            return false
+        }
+        documentLoader.displayDownloadedFile(uri, file)
+        updatePickFileButtonVisibility()
+        closeOtherReaderWindows()
+        return true
+    }
+
     override fun updateTitle() {
-        if (pdf.name.isNotBlank() && taskDescriptionName != pdf.name) {
-            taskDescriptionName = pdf.name
-            setTaskDescription(ActivityManager.TaskDescription(pdf.name))
+        val taskLabel = if (vm.incognito) getString(R.string.mj_app_name) else pdf.name
+        if (taskLabel.isNotBlank() && taskDescriptionName != taskLabel) {
+            taskDescriptionName = taskLabel
+            setTaskDescription(ActivityManager.TaskDescription(taskLabel))
         }
         appTitle.text = pdf.getTitle()
         appTitlePageNumber.text = pdf.getPageCounterText()
@@ -431,10 +534,10 @@ class MainActivity : AppCompatActivity(), ReaderUi {
 
     override fun updateDirtyUiPosition() {
         val params = binding.saveAnnotationsFab.layoutParams as ConstraintLayout.LayoutParams
-        val defaultBottomMargin = (24 * resources.displayMetrics.density).toInt()
+        val defaultBottomMargin = resources.getDimensionPixelSize(R.dimen.section_gap)
         val cardAtBottom = reader.inlineAnnotationActionController.isCardAtBottom()
         val bottomMargin = if (cardAtBottom && binding.textSelectionActionCard.height > 0) {
-            binding.textSelectionActionCard.height + (32 * resources.displayMetrics.density).toInt()
+            binding.textSelectionActionCard.height + resources.getDimensionPixelSize(R.dimen.spacing_huge)
         } else {
             defaultBottomMargin
         }
@@ -448,29 +551,76 @@ class MainActivity : AppCompatActivity(), ReaderUi {
     // Once the user taps rotate, the app owns rotation for this document.
     // The button toggles landscape and portrait only, with no automatic option.
     // The lock clears when another document is opened, and when the app closes.
-    // It is deliberately not saved across app restarts.
+    // It is deliberately not reapplied after an app restart; only Restore on the fullscreen bar brings it back.
     @SuppressLint("SourceLockedOrientationActivity")
     internal fun rotateScreen() {
+        val showingLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        lockOrientation(
+            if (showingLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            }
+        )
+    }
+
+    @SuppressLint("SourceLockedOrientationActivity")
+    internal fun lockOrientation(lock: Int) {
         if (!canControlOrientation()) {
             AppSnackbar.make(binding.root, R.string.rotation_not_available, Snackbar.LENGTH_LONG).show()
             return
         }
         val showingLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val lock = if (showingLandscape) {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        val wantsLandscape = lock == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        pendingRotateCheck = if (showingLandscape != wantsLandscape) {
+            PendingRotateCheck(lock, displayRotation(), showingLandscape)
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            null
         }
         requestedOrientation = lock
         vm.userOrientationLock = lock
     }
 
-    private fun canControlOrientation(): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode) {
-            return false
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val pending = pendingRotateCheck ?: return
+        val wantedOrientation = if (pending.lock == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+            Configuration.ORIENTATION_PORTRAIT
+        } else {
+            Configuration.ORIENTATION_LANDSCAPE
         }
-        val largeScreen = resources.configuration.smallestScreenWidthDp >= LARGE_SCREEN_SW_DP
-        return !(largeScreen && Build.VERSION.SDK_INT >= ORIENTATION_REQUEST_IGNORED_SDK)
+        if (newConfig.orientation != wantedOrientation) {
+            return
+        }
+        pendingRotateCheck = null
+        if (displayRotation() != pending.displayRotation) {
+            return
+        }
+        vm.userOrientationLock = ActivityInfo.SCREEN_ORIENTATION_USER
+        applyOrientationPolicy()
+        if (displayIsLandscape() == pending.wasLandscape) {
+            AppSnackbar.make(binding.root, R.string.rotation_refused_by_screen, Snackbar.LENGTH_LONG).show()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplay(): Display? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
+    }
+
+    private fun displayRotation(): Int = currentDisplay()?.rotation ?: Surface.ROTATION_0
+
+    @Suppress("DEPRECATION")
+    private fun displayIsLandscape(): Boolean {
+        val size = Point()
+        currentDisplay()?.getRealSize(size) ?: return resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        return size.x > size.y
+    }
+
+    private class PendingRotateCheck(val lock: Int, val displayRotation: Int, val wasLandscape: Boolean)
+
+    private fun canControlOrientation(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isInMultiWindowMode
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -487,6 +637,9 @@ class MainActivity : AppCompatActivity(), ReaderUi {
 
     public override fun onResume() {
         super.onResume()
+        if (::reader.isInitialized) {
+            reader.pdfThemeController.applyPageCorners()
+        }
         closeOtherReaderWindows()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (pref.getScreenOn()) {
@@ -498,14 +651,7 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         updateHomeUpIndicator()
         reader.onResume()
 
-        // check if there is a pdf at first
-
-        if (pdf.uri != null) {
-            binding.pickFileButton.visibility = View.GONE
-        }
-        else {
-            binding.pickFileButton.visibility = View.VISIBLE
-        }
+        updatePickFileButtonVisibility()
 
         // restore the full screen mode if was toggled On
         fullscreenController.restoreFullScreenIfNeeded()
@@ -517,6 +663,11 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         if (BuildConfig.DEBUG) {
             stallWatchdog.start()
         }
+    }
+
+    private fun updatePickFileButtonVisibility() {
+        val noDocument = pdf.uri == null || documentLoader.state is LoadState.Failed
+        binding.showPickFileState(noDocument && onlinePdfController.downloadingUrl == null)
     }
 
     private fun closeOtherReaderWindows() {
@@ -581,7 +732,7 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         super.onPause()
     }
 
-    internal fun shareFile(uri: Uri?, asImage: Boolean = false) {
+    internal fun shareFile(uri: Uri?) {
         if (uri == null) {
             checkHasFile()  // only to show the message
             return
@@ -596,14 +747,18 @@ class MainActivity : AppCompatActivity(), ReaderUi {
             }
             return
         }
-        if (asImage) {
-            startShareIntent(imageShareIntent(getString(R.string.share_file), pdf.name, uri))
-            return
-        }
 
         lifecycleScope.launch {
             startShareIntent(pdfShareIntent(this@MainActivity, uri, pdf.name))
         }
+    }
+
+    internal fun shareImage(uri: Uri?, displayName: String) {
+        if (uri == null) {
+            checkHasFile()
+            return
+        }
+        startShareIntent(imageShareIntent(getString(R.string.share_file), displayName, uri))
     }
 
     private fun showShareChoiceDialog(localCopy: File) {
@@ -664,6 +819,7 @@ class MainActivity : AppCompatActivity(), ReaderUi {
             reader.startStaleDocumentRecovery(pdf.uri ?: return)
         }
         else {
+            updatePickFileButtonVisibility()
             AppSnackbar.make(binding.root, R.string.file_opening_error, Snackbar.LENGTH_LONG).show()
             Log.e(TAG, getString(R.string.file_opening_error), exception)
         }
@@ -680,17 +836,6 @@ class MainActivity : AppCompatActivity(), ReaderUi {
             return false
         }
         return isStaleDocumentFailure(exception)
-    }
-
-    private fun isStaleDocumentFailure(exception: Throwable): Boolean {
-        var cause: Throwable? = exception
-        while (cause != null) {
-            if (cause is SecurityException || cause is FileNotFoundException || cause is DocumentUnreachableException) {
-                return true
-            }
-            cause = cause.cause
-        }
-        return false
     }
 
     private fun hasRecoverableUri(): Boolean {
@@ -710,12 +855,14 @@ class MainActivity : AppCompatActivity(), ReaderUi {
     }
 
     private fun couldNotOpenFileDueToMissingPermission(e: Throwable): Boolean {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
-            == PackageManager.PERMISSION_GRANTED
-        ) return false
-        val exceptionMessage = e.message
-        return e is FileNotFoundException && exceptionMessage != null
-            && exceptionMessage.contains(getString(R.string.permission_denied))
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+        val permissionDeniedText = if (!granted && e is FileNotFoundException && e.message != null) {
+            getString(R.string.permission_denied)
+        } else {
+            ""
+        }
+        return couldNotOpenFileDueToMissingPermission(e, granted, permissionDeniedText)
     }
 
     internal fun restartAppIfGranted(isPermissionGranted: Boolean) {
@@ -732,6 +879,7 @@ class MainActivity : AppCompatActivity(), ReaderUi {
 
     internal fun reloadPdf() {
         if (checkHasFile()) {
+            vm.revalidateDocumentOnLoad = true
             recreate()
         }
     }
@@ -759,10 +907,19 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         onlinePdfController.downloadOrShowDownloadedFile(uri)
     }
 
+    override fun finish() {
+        if (vm.incognito && isTaskRoot) {
+            finishAndRemoveTask()
+        } else {
+            super.finish()
+        }
+    }
+
     override fun onStop() {
         if (::reader.isInitialized) {
             reader.autoScrollManager.stop()
             reader.autoScrollSpeedStore.flushPendingSave()
+            reader.fullscreenController.rememberWhileLeavingReader()
         }
         super.onStop()
     }
@@ -780,10 +937,25 @@ class MainActivity : AppCompatActivity(), ReaderUi {
         super.onDestroy()
     }
 
+    override fun showProgress() {
+        if (vm.pendingDownloadUrl != null) {
+            return
+        }
+        binding.progressBar.isIndeterminate = true
+        binding.progressBar.visibility = View.VISIBLE
+    }
+
     override fun hideProgress() {
+        if (vm.pendingDownloadUrl != null) {
+            return
+        }
         binding.progressBar.visibility = View.GONE
         binding.progressBar.isIndeterminate = true
         binding.progressBar.progress = 0
+    }
+
+    companion object {
+        const val DEBUG_PROCESS_BOOTSTRAP_EXTRA = "mjpdf.debug.bootstrap_process"
     }
 
     private fun askForPdfPassword() {
@@ -827,6 +999,9 @@ class MainActivity : AppCompatActivity(), ReaderUi {
             return true
         }
         if (reader.mousePager.handleKeyDown(keyCode, event)) {
+            return true
+        }
+        if (reader.pageKeyPager.handleKeyDown(keyCode)) {
             return true
         }
         return super.onKeyDown(keyCode, event)
@@ -933,6 +1108,3 @@ class MainActivity : AppCompatActivity(), ReaderUi {
     }
 
 }
-
-private const val LARGE_SCREEN_SW_DP = 600
-private const val ORIENTATION_REQUEST_IGNORED_SDK = 36

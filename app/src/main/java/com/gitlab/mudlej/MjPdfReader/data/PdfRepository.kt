@@ -4,17 +4,23 @@ package com.gitlab.mudlej.MjPdfReader.data
 
 import android.util.Log
 import androidx.room.withTransaction
+import com.gitlab.mudlej.MjPdfReader.core.debug.AnnotationTestHooks
 import com.gitlab.mudlej.MjPdfReader.core.io.DocumentIdentities
 import com.gitlab.mudlej.MjPdfReader.core.io.DocumentIdentity
 import com.gitlab.mudlej.MjPdfReader.core.io.UriCanonicalizer
 import com.gitlab.mudlej.MjPdfReader.data.entity.ReadingStatus
+import com.gitlab.mudlej.MjPdfReader.data.entity.NotesProbeEntry
 import com.gitlab.mudlej.MjPdfReader.data.entity.PdfAnnotationSaveDestination
 import com.gitlab.mudlej.MjPdfReader.data.entity.PdfRecord
 import com.gitlab.mudlej.MjPdfReader.data.entity.ScannedPdfEntry
+import com.gitlab.mudlej.MjPdfReader.data.entity.ScannedPdfMetadataFailure
+import com.gitlab.mudlej.MjPdfReader.data.entity.SourceFingerprint
 import com.gitlab.mudlej.MjPdfReader.data.entity.TextModeReflowOverride
 import com.gitlab.mudlej.MjPdfReader.data.entity.UserBookmark
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
 
@@ -38,6 +44,8 @@ class PdfRepository(private val database: AppDatabase) {
         }
     }
 
+    fun observeRecords(): Flow<List<PdfRecord>> = database.pdfRecordDao().observeAll().distinctUntilChanged()
+
     suspend fun upsertRecords(records: List<PdfRecord>) {
         safeWrite {
             database.pdfRecordDao().insertAll(records)
@@ -56,6 +64,12 @@ class PdfRepository(private val database: AppDatabase) {
         }
     }
 
+    suspend fun findBookmarkedHashes(): Set<String> {
+        return withContext(Dispatchers.IO) {
+            database.userBookmarkDao().findBookmarkedHashes().toSet()
+        }
+    }
+
     suspend fun addUserBookmark(bookmark: UserBookmark) {
         safeWrite {
             val dao = database.userBookmarkDao()
@@ -64,7 +78,7 @@ class PdfRepository(private val database: AppDatabase) {
             } else {
                 bookmark
             }
-            dao.upsert(orderedBookmark)
+            dao.insertIfAbsent(orderedBookmark)
         }
     }
 
@@ -118,6 +132,27 @@ class PdfRepository(private val database: AppDatabase) {
         }
     }
 
+    suspend fun isUriStored(uri: String): Boolean {
+        return withContext(Dispatchers.IO) {
+            database.pdfRecordDao().findByUri(uri) != null ||
+                database.pdfAnnotationSaveDestinationDao().findByDestinationUri(uri) != null
+        }
+    }
+
+    suspend fun repairRecordIdentity(
+        previous: PdfRecord,
+        uri: android.net.Uri,
+        fileName: String,
+        canRepair: () -> Boolean,
+    ): Boolean = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            if (!canRepair()) return@withTransaction false
+            database.pdfRecordDao().repairIdentity(
+                previous.hash, previous.uri, previous.sourceUri, uri, fileName,
+            ) == 1
+        }
+    }
+
     suspend fun setRecordSourceUri(fileHash: String, sourceUri: String?) {
         safeWrite {
             database.pdfRecordDao().updateSourceUri(fileHash, sourceUri)
@@ -133,6 +168,12 @@ class PdfRepository(private val database: AppDatabase) {
     suspend fun findAnnotationSaveDestinationByDestinationUri(destinationUri: String): PdfAnnotationSaveDestination? {
         return withContext(Dispatchers.IO) {
             database.pdfAnnotationSaveDestinationDao().findByDestinationUri(destinationUri)
+        }
+    }
+
+    suspend fun findAllAnnotationSaveDestinations(): List<PdfAnnotationSaveDestination> {
+        return withContext(Dispatchers.IO) {
+            database.pdfAnnotationSaveDestinationDao().findAll()
         }
     }
 
@@ -164,6 +205,7 @@ class PdfRepository(private val database: AppDatabase) {
         uri: android.net.Uri? = null,
         context: android.content.Context? = null,
     ): String {
+        AnnotationTestHooks.awaitIdentityRelease()
         val dao = database.pdfRecordDao()
         val shouldConvert = withContext(Dispatchers.IO) {
             if (dao.hasRecord(identities.identity)) {
@@ -217,11 +259,10 @@ class PdfRepository(private val database: AppDatabase) {
     suspend fun copyOrUpdateRecordIdentity(
         oldHash: String,
         newHash: String,
-        sourceUri: android.net.Uri,
+        replacingSourceFile: Boolean,
         destinationUri: android.net.Uri,
         fileName: String,
     ) {
-        val replacingSourceFile = sourceUri.toString() == destinationUri.toString()
         if (oldHash == newHash) {
             safeWrite {
                 database.pdfRecordDao()
@@ -287,9 +328,11 @@ class PdfRepository(private val database: AppDatabase) {
         }
     }
 
-    suspend fun setPageNumber(fileHash: String, page: Int) {
-        safeWrite {
-            database.pdfRecordDao().updatePageNumber(fileHash, page)
+    suspend fun setPageNumber(fileHash: String, page: Int, order: Long = nextPositionOrder()) {
+        positionWriteOrder.writeIfNewest(fileHash, order) {
+            safeWrite {
+                database.pdfRecordDao().updatePageNumber(fileHash, page)
+            }
         }
     }
 
@@ -418,27 +461,130 @@ class PdfRepository(private val database: AppDatabase) {
         }
     }
 
+    suspend fun findScannedPdfByPath(path: String): ScannedPdfEntry? = withContext(Dispatchers.IO) {
+        database.scannedPdfEntryDao().findByPath(path)
+    }
+
+    suspend fun pruneScannedPdf(fingerprint: SourceFingerprint): Boolean = scanTransaction {
+        database.scannedPdfEntryDao().deleteByFingerprint(
+            fingerprint.path, fingerprint.size, fingerprint.lastModified,
+        ) == 1
+    }
+
+    suspend fun findPendingScannedPdfs(): List<ScannedPdfEntry> {
+        return withContext(Dispatchers.IO) {
+            database.scannedPdfEntryDao().findPending()
+        }
+    }
+
+    suspend fun persistDiscoveredPdfs(entries: List<ScannedPdfEntry>) {
+        scanTransaction {
+            database.scannedPdfEntryDao().upsertAll(entries)
+        }
+    }
+
+    suspend fun completeScannedPdfMetadata(
+        fingerprint: SourceFingerprint,
+        hash: String?,
+        pageCount: Int,
+    ): Boolean = scanTransaction {
+        database.scannedPdfEntryDao().completeMetadata(
+            path = fingerprint.path,
+            size = fingerprint.size,
+            lastModified = fingerprint.lastModified,
+            hash = hash,
+            pageCount = pageCount,
+        ) == 1
+    }
+
+    suspend fun failScannedPdfMetadata(
+        fingerprint: SourceFingerprint,
+        hash: String?,
+        failure: ScannedPdfMetadataFailure,
+    ): Boolean = scanTransaction {
+        database.scannedPdfEntryDao().failMetadata(
+            path = fingerprint.path,
+            size = fingerprint.size,
+            lastModified = fingerprint.lastModified,
+            hash = hash,
+            failure = failure,
+        ) == 1
+    }
+
+    suspend fun recordScannedPdfWorkerDeath(fingerprint: SourceFingerprint): ScannedPdfEntry? =
+        scanTransaction {
+            val changed = database.scannedPdfEntryDao().recordWorkerDeath(
+                path = fingerprint.path,
+                size = fingerprint.size,
+                lastModified = fingerprint.lastModified,
+            )
+            if (changed == 0) return@scanTransaction null
+            database.scannedPdfEntryDao().findByPath(fingerprint.path)
+        }
+
+    suspend fun updateScannedPdfHash(fingerprint: SourceFingerprint, hash: String): Boolean =
+        withContext(Dispatchers.IO) {
+            database.scannedPdfEntryDao().updateHash(
+                path = fingerprint.path,
+                size = fingerprint.size,
+                lastModified = fingerprint.lastModified,
+                hash = hash,
+            ) == 1
+        }
+
+    suspend fun pruneScannedPdfsThrowing(paths: List<String>) {
+        scanTransaction {
+            database.scannedPdfEntryDao().deleteByPaths(paths)
+        }
+    }
+
+    suspend fun renameScannedPdfThrowing(oldPath: String, newPath: String): Boolean =
+        scanTransaction {
+            database.scannedPdfEntryDao().updatePath(oldPath, newPath) == 1
+        }
+
     suspend fun findScannedPdfsByHash(hash: String): List<ScannedPdfEntry> {
         return withContext(Dispatchers.IO) {
             database.scannedPdfEntryDao().findByHash(hash)
         }
     }
 
-    suspend fun upsertScannedPdfs(entries: List<ScannedPdfEntry>) {
+    private suspend fun <T> scanTransaction(block: () -> T): T = withContext(Dispatchers.IO) {
+        database.withTransaction { block() }
+    }
+
+    suspend fun deleteNotesProbesOfOtherRules(rulesVersion: Int) {
         safeWrite {
-            database.scannedPdfEntryDao().upsertAll(entries)
+            database.notesProbeEntryDao().deleteOtherRulesVersions(rulesVersion)
         }
     }
 
-    suspend fun pruneScannedPdfs(paths: List<String>) {
-        safeWrite {
-            database.scannedPdfEntryDao().deleteByPaths(paths)
+    suspend fun findNotesProbes(rulesVersion: Int): List<NotesProbeEntry> = withContext(Dispatchers.IO) {
+        try {
+            database.notesProbeEntryDao().findByRulesVersion(rulesVersion)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Reading the stored notes results failed", e)
+            emptyList()
         }
     }
 
-    suspend fun updateScannedPdfPath(oldPath: String, newPath: String) {
+    suspend fun saveNotesProbes(entries: List<NotesProbeEntry>) {
         safeWrite {
-            database.scannedPdfEntryDao().updatePath(oldPath, newPath)
+            database.notesProbeEntryDao().upsertAll(entries)
+        }
+    }
+
+    suspend fun clearNotesProbes() {
+        withContext(Dispatchers.IO) {
+            database.notesProbeEntryDao().deleteAll()
+        }
+    }
+
+    suspend fun deleteNotesProbes(uris: List<String>) {
+        safeWrite {
+            uris.chunked(DELETE_CHUNK).forEach { database.notesProbeEntryDao().deleteByUris(it) }
         }
     }
 
@@ -484,13 +630,24 @@ class PdfRepository(private val database: AppDatabase) {
         }
     }
 
-    suspend fun setTextModeReflow(fileHash: String, joinParagraphs: Boolean?, detectHeadings: Boolean?, codeBlocks: Boolean?) {
+    suspend fun setTextModeReflow(
+        fileHash: String,
+        joinParagraphs: Boolean?,
+        detectHeadings: Boolean?,
+        codeBlocks: Boolean?,
+        hidePageHeadersAndFooters: Boolean?,
+        showImages: Boolean?,
+    ) {
         safeWrite {
-            database.pdfRecordDao().updateTextModeReflow(fileHash, joinParagraphs, detectHeadings, codeBlocks)
+            database.pdfRecordDao().updateTextModeReflow(fileHash, joinParagraphs, detectHeadings, codeBlocks, hidePageHeadersAndFooters, showImages)
         }
     }
 
-    private companion object {
-        const val TAG = "PdfRepository"
+    companion object {
+        private const val TAG = "PdfRepository"
+        private const val DELETE_CHUNK = 500
+        private val positionWriteOrder = PositionWriteOrder()
+
+        fun nextPositionOrder(): Long = positionWriteOrder.next()
     }
 }

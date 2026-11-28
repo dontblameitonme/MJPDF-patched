@@ -5,14 +5,16 @@ package com.gitlab.mudlej.MjPdfReader.ui.home
 import android.content.Intent
 import android.view.View
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.isVisible
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.ui.keepBelowStatusBar
 import com.gitlab.mudlej.MjPdfReader.data.Preferences
 import com.gitlab.mudlej.MjPdfReader.databinding.DialogHomeMenuBinding
 import com.gitlab.mudlej.MjPdfReader.ui.about.AboutActivity
 import com.gitlab.mudlej.MjPdfReader.ui.reader.MainActivity
 import com.gitlab.mudlej.MjPdfReader.ui.settings.SettingsActivity
-import com.gitlab.mudlej.MjPdfReader.core.ui.SegmentedButtonStyler
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
 
 class HomeMenuDialog(
     private val activity: AppCompatActivity,
@@ -21,63 +23,58 @@ class HomeMenuDialog(
     private val onViewModeChanged: () -> Unit,
     private val onGridSizeChanged: () -> Unit,
     private val onSortChanged: () -> Unit,
+    private val onLibraryFilterChanged: () -> Unit,
     private val onFolderModeChanged: () -> Unit,
     private val onShowStats: () -> Unit,
     private val hasFullAccess: () -> Boolean,
     private val onScanLocations: () -> Unit,
+    private val onFullRescan: () -> Unit,
 ) {
 
     fun show() {
         val binding = DialogHomeMenuBinding.inflate(activity.layoutInflater)
-        val dialog = MaterialAlertDialogBuilder(activity)
-            .setView(binding.root)
-            .create()
+        val dialog = BottomSheetDialog(activity)
+        dialog.setContentView(binding.root)
+        dialog.keepBelowStatusBar(activity)
+        dialog.behavior.skipCollapsed = true
+        dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
 
         val tab = currentTab()
-        binding.librarySection.visibility =
-            if (tab == HomeTab.LIBRARY) View.VISIBLE else View.GONE
-        binding.foldersSection.visibility =
-            if (tab == HomeTab.FOLDERS) View.VISIBLE else View.GONE
-        binding.menuDivider.visibility =
-            if (tab == HomeTab.RECENT) View.GONE else View.VISIBLE
+        binding.librarySection.isVisible = tab == HomeTab.LIBRARY
+        binding.foldersSection.isVisible = tab == HomeTab.FOLDERS
+        binding.sortSection.isVisible = tab != HomeTab.RECENT
+        binding.libraryFilterSection.isVisible = tab == HomeTab.LIBRARY
+        binding.menuDivider.isVisible = tab != HomeTab.RECENT
 
         bindViewMode(binding)
         bindGridSize(binding)
-        bindSort(binding)
+        bindSort(binding, tab)
+        bindLibraryFilter(binding)
         bindFoldersMode(binding)
         updateGridSizeVisibility(binding)
-
-        SegmentedButtonStyler.attach(binding.viewModeGroup)
-        SegmentedButtonStyler.attach(binding.gridSizeGroup)
-        SegmentedButtonStyler.attach(binding.sortGroup)
-        SegmentedButtonStyler.attach(binding.foldersModeGroup)
-
-        binding.settingsRow.setOnClickListener {
-            dialog.dismiss()
-            activity.startActivity(Intent(activity, SettingsActivity::class.java))
-        }
-        binding.aboutRow.setOnClickListener {
-            dialog.dismiss()
-            activity.startActivity(Intent(activity, AboutActivity::class.java))
-        }
-        binding.statsRow.setOnClickListener {
-            dialog.dismiss()
-            onShowStats()
-        }
-        binding.scanLocationsRow.visibility =
-            if (hasFullAccess()) View.VISIBLE else View.GONE
-        binding.scanLocationsRow.setOnClickListener {
-            dialog.dismiss()
-            onScanLocations()
-        }
-        binding.openOnlineRow.setOnClickListener {
-            dialog.dismiss()
-            val intent = Intent(activity, MainActivity::class.java)
-            intent.putExtra(HomeActivity.EXTRA_OPEN_ONLINE_DIALOG, true)
-            activity.startActivity(intent)
-        }
+        bindActions(binding, dialog)
 
         dialog.show()
+    }
+
+    private fun bindActions(binding: DialogHomeMenuBinding, dialog: BottomSheetDialog) {
+        fun action(row: View, run: () -> Unit) = row.setOnClickListener {
+            dialog.dismiss()
+            run()
+        }
+        binding.scanLocationsRow.isVisible = hasFullAccess()
+        binding.fullRescanRow.isVisible = hasFullAccess() && pref.getScanMode() != ScanMode.NOT_CONFIGURED
+        binding.rescanTileRow.isVisible = binding.fullRescanRow.isVisible || binding.openOnlineRow.isVisible
+        action(binding.statsRow) { onShowStats() }
+        action(binding.scanLocationsRow) { onScanLocations() }
+        action(binding.fullRescanRow) { onFullRescan() }
+        action(binding.openOnlineRow) {
+            activity.startActivity(
+                Intent(activity, MainActivity::class.java).putExtra(HomeActivity.EXTRA_OPEN_ONLINE_DIALOG, true)
+            )
+        }
+        action(binding.settingsRow) { activity.startActivity(Intent(activity, SettingsActivity::class.java)) }
+        action(binding.aboutRow) { activity.startActivity(Intent(activity, AboutActivity::class.java)) }
     }
 
     private fun bindViewMode(binding: DialogHomeMenuBinding) {
@@ -101,8 +98,7 @@ class HomeMenuDialog(
     }
 
     private fun updateGridSizeVisibility(binding: DialogHomeMenuBinding) {
-        binding.gridSizeSection.visibility =
-            if (pref.getHomeViewMode() == HomeViewMode.GRID) View.VISIBLE else View.GONE
+        binding.gridSizeSection.isVisible = pref.getHomeViewMode() == HomeViewMode.GRID
     }
 
     private fun bindGridSize(binding: DialogHomeMenuBinding) {
@@ -129,26 +125,44 @@ class HomeMenuDialog(
         }
     }
 
-    private fun bindSort(binding: DialogHomeMenuBinding) {
-        binding.sortGroup.check(
-            when (pref.getHomeSort()) {
-                HomeSortOrder.LAST_OPENED -> R.id.sortLastOpenedButton
-                HomeSortOrder.NAME -> R.id.sortNameButton
-            }
-        )
-        binding.sortGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) {
-                return@addOnButtonCheckedListener
-            }
-            val newSort = if (checkedId == R.id.sortNameButton) {
-                HomeSortOrder.NAME
-            } else {
-                HomeSortOrder.LAST_OPENED
-            }
-            if (newSort != pref.getHomeSort()) {
-                pref.setHomeSort(newSort)
-                onSortChanged()
-            }
+    private fun bindSort(binding: DialogHomeMenuBinding, tab: HomeTab) {
+        if (tab == HomeTab.RECENT) return
+        val orders = HomeSortOrder.entries
+        val labels = orders.map { activity.getString(it.labelRes) }
+        fun show(sort: HomeSort) {
+            binding.sortDropdown.setText(labels[orders.indexOf(sort.order)], false)
+            binding.sortDirectionButton.setText(
+                if (sort.reversed) sort.order.reversedDirectionRes else sort.order.directionRes
+            )
+        }
+        fun pick(sort: HomeSort) {
+            pref.setTabSort(tab, sort)
+            show(sort)
+            onSortChanged()
+        }
+
+        binding.sortDropdown.setSimpleItems(labels.toTypedArray())
+        show(pref.getTabSort(tab))
+        binding.sortDropdown.setOnItemClickListener { _, _, position, _ ->
+            val order = orders[position]
+            if (order != pref.getTabSort(tab).order) pick(HomeSort(order))
+        }
+        binding.sortDirectionButton.setOnClickListener {
+            val sort = pref.getTabSort(tab)
+            pick(sort.copy(reversed = !sort.reversed))
+        }
+    }
+
+    private fun bindLibraryFilter(binding: DialogHomeMenuBinding) {
+        val filters = LibraryFilter.entries
+        val labels = filters.map { activity.getString(it.labelRes) }
+        binding.libraryFilterDropdown.setSimpleItems(labels.toTypedArray())
+        binding.libraryFilterDropdown.setText(labels[filters.indexOf(pref.getLibraryFilter())], false)
+        binding.libraryFilterDropdown.setOnItemClickListener { _, _, position, _ ->
+            val filter = filters[position]
+            if (filter == pref.getLibraryFilter()) return@setOnItemClickListener
+            pref.setLibraryFilter(filter)
+            onLibraryFilterChanged()
         }
     }
 
@@ -167,5 +181,4 @@ class HomeMenuDialog(
             }
         }
     }
-
 }

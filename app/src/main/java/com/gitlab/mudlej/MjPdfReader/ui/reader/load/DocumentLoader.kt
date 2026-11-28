@@ -4,7 +4,6 @@ package com.gitlab.mudlej.MjPdfReader.ui.reader.load
 
 import android.content.ContentResolver
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.net.toUri
 import com.github.barteksc.pdfviewer.PDFView
@@ -19,22 +18,22 @@ import com.gitlab.mudlej.MjPdfReader.databinding.ActivityMainBinding
 import com.gitlab.mudlej.MjPdfReader.data.HistoryPolicy
 import com.gitlab.mudlej.MjPdfReader.data.PdfRepository
 import com.gitlab.mudlej.MjPdfReader.data.resolveReadingLayout
-import com.gitlab.mudlej.MjPdfReader.data.entity.PdfRecord
 import com.gitlab.mudlej.MjPdfReader.ui.reader.ReaderUi
 import com.gitlab.mudlej.MjPdfReader.ui.reader.ReaderViewModel
 import com.gitlab.mudlej.MjPdfReader.ui.reader.controls.readingdirection.ReadingDirectionResolver
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
-import com.gitlab.mudlej.MjPdfReader.core.io.UriCanonicalizer
 import com.gitlab.mudlej.MjPdfReader.core.io.getFileName
-import com.google.android.material.color.MaterialColors
+import com.gitlab.mudlej.MjPdfReader.ui.reader.controls.PageToneColors
+import com.gitlab.mudlej.MjPdfReader.ui.reader.controls.PdfThemeController
 import com.google.android.material.snackbar.Snackbar
 import com.shockwave.pdfium.PdfPasswordException
-import java.io.File
-import java.time.LocalDateTime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class DocumentLoader(
     private val binding: ActivityMainBinding,
@@ -54,8 +53,20 @@ class DocumentLoader(
 
     private val listeners = mutableListOf<DocumentListener>()
     private var hashErrorShownForToken = -1L
+    private var displayNameJob: Job? = null
     private val doc get() = vm.doc
     private val context get() = binding.root.context
+
+    private val source = DocumentSource(context)
+    private val records = DocumentRecords(
+        binding = binding,
+        vm = vm,
+        pdfRepository = pdfRepository,
+        historyPolicy = historyPolicy,
+        readingDirectionResolver = readingDirectionResolver,
+        source = source,
+        onRecordAvailable = { fileHash -> emit { it.onRecordAvailable(fileHash) } },
+    )
 
     fun subscribe(listener: DocumentListener) {
         listeners.add(listener)
@@ -69,14 +80,15 @@ class DocumentLoader(
         listeners.forEach(action)
     }
 
-    fun prepareNewDocument(uri: Uri) {
+    fun prepareNewDocument(uri: Uri, keepIncognitoFile: File? = null) {
         if (doc.uri == uri) {
             return
         }
         state = LoadState.Idle
         emit { it.onDocumentReset() }
         vm.beginNewDocument(uri, pref.getAlwaysHideMargins())
-        OnlineDocumentStore.sweepIncognito(context)
+        vm.pendingDownloadUrl = null
+        OnlineDocumentStore.sweepIncognito(context, keepIncognitoFile)
         ui.updateDirtyUi()
     }
 
@@ -101,71 +113,110 @@ class DocumentLoader(
             return
         }
 
-        prepareNewDocument(uri)
+        if (uri.isOnlineDocument()) {
+            openOnlineDocument(uri)
+            return
+        }
 
-        doc.name = getFileName(context, uri)
+        adoptDocument(uri)
+        loadCurrentDocument(savePassword)
+    }
+
+    fun displayDownloadedFile(uri: Uri, file: File) {
+        adoptDocument(uri, file)
+        initPdfViewAndLoad(binding.pdfView.fromFile(file))
+    }
+
+    private fun adoptDocument(uri: Uri, keepIncognitoFile: File? = null) {
+        val sameDocument = doc.uri == uri
+        prepareNewDocument(uri, keepIncognitoFile)
+        resolveDisplayName(uri, sameDocument)
         ui.updateActionBar()
         ui.updateTitle()
         doc.resetLength()
+    }
 
-        val scheme = uri.scheme
-        if (scheme != null && (scheme.contains("http") || scheme.contains("org.nextcloud.documents"))) {
-            openOnlineDocument(uri)
+    private fun resolveDisplayName(uri: Uri, keepCurrentName: Boolean) {
+        displayNameJob?.cancel()
+        displayNameJob = null
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
+            doc.name = getFileName(context, uri)
+            return
         }
-        else {
-            loadCurrentDocument(savePassword)
+        if (!keepCurrentName) {
+            doc.name = ""
+        }
+        displayNameJob = scope.launch {
+            val name = withContext(Dispatchers.IO) { getFileName(context, uri) }
+            if (doc.uri == uri) {
+                doc.name = name
+                ui.updateTitle()
+            }
         }
     }
 
     fun loadCurrentDocument(savePassword: Boolean = false) {
         val uri = doc.uri ?: return
-        val file = OnlineDocumentStore.fileFor(context, uri.toString())
-        val configurator = if (file != null) {
-            binding.pdfView.fromFile(file)
-        } else {
-            binding.pdfView.fromUri(uri)
+        val loadToken = vm.currentLoadToken
+        scope.launch {
+            val file = withContext(Dispatchers.IO) { OnlineDocumentStore.fileFor(context, uri.toString()) }
+            if (!vm.isCurrent(loadToken, uri)) {
+                return@launch
+            }
+            val configurator = if (file != null) {
+                binding.pdfView.fromFile(file)
+            } else {
+                binding.pdfView.fromUri(uri)
+            }
+            initPdfViewAndLoad(configurator, savePassword = savePassword)
         }
-        initPdfViewAndLoad(configurator, savePassword = savePassword)
     }
 
     fun initPdfViewAndLoad(viewConfigurator: Configurator, savePassword: Boolean = false) {
-        val loadToken = vm.currentLoadToken
+        com.gitlab.mudlej.MjPdfReader.core.debug.ReaderTestHooks.noteDocumentLoadStarted()
+        var loadToken = vm.currentLoadToken
         val documentUri = doc.uri
-        val viewState = vm.pendingViewState
+        val previousHash = doc.fileHash
         state = LoadState.Loading
+        scheduleLoadProgress(loadToken, documentUri)
         scope.launch {
-            val hash = doc.fileHash ?: resolveDocumentIdentity(doc.uri)
+            com.gitlab.mudlej.MjPdfReader.core.debug.ReaderTestHooks.awaitDocumentLoadRelease()
+            val revalidating = vm.revalidateDocumentOnLoad
+            val resolvedHash = if (revalidating) {
+                resolveDocumentIdentity(documentUri)
+            } else {
+                previousHash ?: resolveDocumentIdentity(documentUri)
+            }
             if (!vm.isCurrent(loadToken, documentUri)) {
                 return@launch
             }
-            if (hash == null && doc.pageNumber == 0) {
-                val failedUri = doc.uri
-                val readable = failedUri != null && isUriReadable(failedUri)
-                if (!vm.isCurrent(loadToken, documentUri)) {
-                    return@launch
-                }
-                if (readable) {
-                    showFailedToComputeHashError()
-                } else {
-                    val recoveredFile = failedUri?.let { unreadableUri ->
-                        withContext(Dispatchers.IO) { UriCanonicalizer.canonicalize(context, unreadableUri) }
-                    }
-                    if (!vm.isCurrent(loadToken, documentUri)) {
-                        return@launch
-                    }
-                    val recoveredUri = recoveredFile?.let(Uri::fromFile)
-                    if (recoveredUri != null && recoveredUri != doc.uri) {
-                        withContext(Dispatchers.Main) {
-                            displayFromUri(recoveredUri, savePassword)
-                        }
-                    } else {
-                        val failure = DocumentUnreachableException(failedUri)
-                        state = LoadState.Failed(failure)
-                        withContext(Dispatchers.Main) {
-                            hideProgressBar(loadToken, documentUri)
-                            emit { it.onLoadFailed(failure) }
-                        }
-                    }
+            vm.revalidateDocumentOnLoad = false
+            val identity = decideIdentity(
+                revalidating = revalidating,
+                previousHash = previousHash,
+                resolvedHash = resolvedHash,
+                canRecord = revalidating && resolvedHash != null && historyPolicy.canRecord(),
+                hasUri = documentUri != null,
+                pageNumber = doc.pageNumber,
+            )
+            val hash = identity.hash
+            if (identity.clearFileHash) {
+                doc.fileHash = null
+            }
+            if (identity.resetReadingDirection) {
+                doc.readingDirectionResolved = false
+            }
+            if (identity.resetDocument && documentUri != null) {
+                emit { it.onDocumentReset() }
+                vm.beginNewDocument(documentUri, pref.getAlwaysHideMargins())
+                doc.password = null
+                loadToken = vm.currentLoadToken
+                ui.updateDirtyUi()
+                scheduleLoadProgress(loadToken, documentUri)
+            }
+            val viewState = vm.pendingViewState
+            if (identity.useHashlessPath) {
+                if (!canLoadWithoutHash(loadToken, documentUri, savePassword)) {
                     return@launch
                 }
             }
@@ -179,11 +230,13 @@ class DocumentLoader(
                 return@launch
             }
 
-            val openAtFirstPageOverride = doc.pageNumber == 0 && pref.getAlwaysOpenAtFirstPage()
-            val pageNumber = if (doc.pageNumber == 0 && hash != null && !openAtFirstPageOverride) {
-                pdfRepository.findPageNumber(hash)
+            val opening = decideDocumentOpening(
+                doc.pageNumber, hash, doc.pageNumber == 0 && pref.getAlwaysOpenAtFirstPage(),
+            )
+            val pageNumber = if (opening.restoreStoredPage && hash != null) {
+                opening.pageToOpen(pdfRepository.findPageNumber(hash))
             } else {
-                doc.pageNumber
+                opening.pageToOpen()
             }
             if (!vm.isCurrent(loadToken, documentUri)) {
                 return@launch
@@ -204,7 +257,7 @@ class DocumentLoader(
                 return@launch
             }
             vm.setPage(pageNumber)
-            if (openAtFirstPageOverride) {
+            if (opening.suppressPositionPersist) {
                 vm.suppressPositionPersistAt(pageNumber)
             } else {
                 vm.clearPositionPersistSuppression()
@@ -213,9 +266,11 @@ class DocumentLoader(
             doc.readingDirectionOverride = readingDirectionState.overrideDirection
             doc.detectedReadingDirection = readingDirectionState.detectedDirection
             doc.effectiveReadingDirection = readingDirectionState.effectiveDirection
+            doc.readingDirectionResolved = true
+            displayNameJob?.join()
             withContext(Dispatchers.Main) {
                 if (vm.isCurrent(loadToken, documentUri)) {
-                    initPdfViewAndLoad(
+                    configureAndLoad(
                         viewConfigurator,
                         pageNumber,
                         savePassword,
@@ -239,7 +294,7 @@ class DocumentLoader(
     ) {
         val zoomDisabled = binding.pdfView.isZoomDisabled
         val horizontalSwipeDisabled = binding.pdfView.isHorizontalSwipeDisabled
-        initPdfViewAndLoad(
+        configureAndLoad(
             configurator,
             pageNumber,
             savePassword = false,
@@ -256,11 +311,9 @@ class DocumentLoader(
     }
 
     fun applyTileRenderingPreferences() {
-        val partSize = pref.getPartSize()
-        Constants.PART_SIZE = partSize
-        val tilePixels = partSize * partSize
-        Constants.Cache.CACHE_SIZE =
-            (TILE_CACHE_PIXEL_BUDGET / tilePixels).toInt().coerceIn(MIN_TILE_CACHE_SIZE, MAX_TILE_CACHE_SIZE)
+        val values = tileRenderingPreferences(pref.getPartSize())
+        Constants.PART_SIZE = values.partSize
+        Constants.Cache.CACHE_SIZE = values.cacheSize
     }
 
     fun showFailedToComputeHashError() {
@@ -274,16 +327,35 @@ class DocumentLoader(
         Log.e(TAG, "showFailedToComputeHashError: $message", RuntimeException())
     }
 
-    private suspend fun isUriReadable(uri: Uri): Boolean {
-        return withContext(Dispatchers.IO) {
-            if (uri.scheme == "file") {
-                uri.path?.let { File(it).canRead() } == true
-            } else {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { } != null
-                }.getOrDefault(false)
+    private suspend fun canLoadWithoutHash(loadToken: Long, documentUri: Uri?, savePassword: Boolean): Boolean {
+        val failedUri = doc.uri
+        val readable = failedUri != null && source.isReadable(failedUri)
+        if (!vm.isCurrent(loadToken, documentUri)) {
+            return false
+        }
+        if (readable) {
+            showFailedToComputeHashError()
+            return true
+        }
+
+        val recoveredFile = failedUri?.let { source.canonicalFile(it) }
+        if (!vm.isCurrent(loadToken, documentUri)) {
+            return false
+        }
+        val recoveredUri = recoveredFile?.let(Uri::fromFile)
+        if (recoveredUri != null && recoveredUri != doc.uri) {
+            withContext(Dispatchers.Main) {
+                displayFromUri(recoveredUri, savePassword)
+            }
+        } else {
+            val failure = DocumentUnreachableException(failedUri)
+            state = LoadState.Failed(failure)
+            withContext(Dispatchers.Main) {
+                hideProgressBar(loadToken, documentUri)
+                emit { it.onLoadFailed(failure) }
             }
         }
+        return false
     }
 
     private suspend fun resolveAnnotationDestination(documentUri: Uri?) {
@@ -307,7 +379,7 @@ class DocumentLoader(
         return CropMargins.fromStorageString(storedCropMargins)
     }
 
-    private fun initPdfViewAndLoad(
+    private fun configureAndLoad(
         viewConfigurator: Configurator,
         pageNumber: Int,
         savePassword: Boolean,
@@ -360,7 +432,7 @@ class DocumentLoader(
             .pageFling(layout.pageFling)
             .freeScrollMode(layout.freeScroll)
             .enableTextSelection(pref.getInlineTextSelection())
-            .textSelectionColor(MaterialColors.getColor(binding.root, R.attr.colorPrimary))
+            .textSelectionColor(PageToneColors.of(context, PdfThemeController.effectivePdfDarkTheme(context, pref)).accent)
             .cropMargins(vm.cropMarginsEnabled)
             .cachedCropMargins(cachedCropMargins)
             .onLoad { pageCount ->
@@ -392,7 +464,7 @@ class DocumentLoader(
         documentUri: Uri?,
     ) {
         scope.launch {
-            persistRecord(savePassword, expectedFileHash, loadToken, documentUri)
+            records.persistRecord(savePassword, expectedFileHash, loadToken, documentUri)
         }
     }
 
@@ -400,133 +472,12 @@ class DocumentLoader(
         val documentUri = doc.uri ?: return
         val loadToken = vm.currentLoadToken
         scope.launch {
-            persistRecord(false, doc.fileHash, loadToken, documentUri)
+            records.persistRecord(false, doc.fileHash, loadToken, documentUri)
             val fileHash = doc.fileHash
             if (fileHash != null && vm.isCurrent(loadToken, documentUri) && historyPolicy.canRecord()) {
                 pdfRepository.setPageNumber(fileHash, doc.pageNumber)
             }
         }
-    }
-
-    private suspend fun persistRecord(
-        savePassword: Boolean,
-        expectedFileHash: String?,
-        loadToken: Long,
-        documentUri: Uri?,
-    ) {
-        val password = if (savePassword) doc.password else null
-        val documentTitle = runCatching { binding.pdfView.documentMeta?.title }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
-        if (!vm.isCurrent(loadToken, documentUri)) {
-            return
-        }
-
-        if (doc.fileHash == null && expectedFileHash == null) {
-            val computedHash = resolveDocumentIdentity(doc.uri)
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            doc.fileHash = computedHash
-        }
-        if (!vm.isCurrent(loadToken, documentUri)) {
-            return
-        }
-
-        val fileHash = expectedFileHash ?: doc.fileHash
-        if (fileHash == null) {
-            Log.e(TAG, "createPdfRecord: Failed to compute fileHash while creating PdfRecord")
-            return
-        }
-        doc.fileHash = fileHash
-
-        if (!historyPolicy.canRecord()) {
-            emit { it.onRecordAvailable(fileHash) }
-            return
-        }
-
-        if (pdfRepository.hasRecord(fileHash)) {
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            pdfRepository.setLastOpened(fileHash, LocalDateTime.now())
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            pdfRepository.setLength(fileHash, doc.length)
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            updateRecordUri(fileHash)
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            if (documentTitle != null) {
-                pdfRepository.setDocumentTitle(fileHash, documentTitle)
-            }
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            if (password != null) {
-                pdfRepository.setPassword(fileHash, password)
-            }
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            doc.autoScrollSpeed?.let { pdfRepository.setAutoScrollSpeed(fileHash, it) }
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            readingDirectionResolver.saveState(fileHash)
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            emit { it.onRecordAvailable(fileHash) }
-        }
-        else {
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            val record = doc.toPdfRecord(fileHash, password)
-            pdfRepository.saveRecordInBackground(record)
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            if (documentTitle != null) {
-                pdfRepository.setDocumentTitle(fileHash, documentTitle)
-            }
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            updateRecordUri(fileHash)
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            doc.autoScrollSpeed?.let { pdfRepository.setAutoScrollSpeed(fileHash, it) }
-            if (!vm.isCurrent(loadToken, documentUri)) {
-                return
-            }
-            emit { it.onRecordAvailable(fileHash) }
-        }
-    }
-
-    private suspend fun updateRecordUri(fileHash: String) {
-        val currentUri = doc.uri ?: return
-        val canonicalFile = withContext(Dispatchers.IO) { UriCanonicalizer.canonicalize(context, currentUri) }
-        val durableUri = canonicalFile?.let(Uri::fromFile) ?: currentUri
-        val storedUri = pdfRepository.findRecord(fileHash)?.uri
-        if (storedUri?.toString() == durableUri.toString()) {
-            return
-        }
-        if (canonicalFile == null && storedUri != null && isUriReadable(storedUri)) {
-            return
-        }
-        pdfRepository.updateRecordIdentity(
-            fileHash,
-            durableUri,
-            doc.name.removeSuffix(".pdf"),
-            LocalDateTime.now(),
-        )
     }
 
     private fun setCurrentPage(
@@ -540,6 +491,10 @@ class DocumentLoader(
             return
         }
         vm.setPage(pageNumber)
+        val positionOrder = PdfRepository.nextPositionOrder()
+        val savePosition = historyPolicy.canRecord() && vm.canPersistPosition(pageNumber)
+        val knownHash = doc.fileHash ?: expectedFileHash
+        val pageDocumentUri = doc.uri
         doc.pageRangeStart = binding.pdfView.getRowFirstPage(pageNumber)
         doc.pageRangeEnd = binding.pdfView.getRowLastPage(pageNumber)
         doc.initPdfLength(pageCount)
@@ -554,10 +509,15 @@ class DocumentLoader(
         binding.pdfView.announceForAccessibility(announcement)
 
         scope.launch {
-            if (!vm.isCurrent(loadToken, documentUri)) {
+            if (!savePosition && !vm.isCurrent(loadToken, documentUri)) {
                 return@launch
             }
-            val hash = doc.fileHash ?: expectedFileHash ?: resolveDocumentIdentity(doc.uri)
+            val hash = knownHash ?: resolveDocumentIdentity(pageDocumentUri)
+            if (hash != null && savePosition) {
+                launch {
+                    pdfRepository.setPageNumber(hash, pageNumber, positionOrder)
+                }
+            }
             if (!vm.isCurrent(loadToken, documentUri)) {
                 return@launch
             }
@@ -565,9 +525,6 @@ class DocumentLoader(
                 doc.fileHash = hash
                 emit { it.onFileHashComputed() }
                 attachPreviewDiskIfCurrent(hash, loadToken, documentUri)
-                if (historyPolicy.canRecord() && vm.canPersistPosition(pageNumber)) {
-                    pdfRepository.setPageNumber(hash, pageNumber)
-                }
             }
             else {
                 showFailedToComputeHashError()
@@ -576,13 +533,14 @@ class DocumentLoader(
     }
 
     private suspend fun attachPreviewDiskIfCurrent(fileHash: String, loadToken: Long, documentUri: Uri?) {
-        val sizeBytes = resolveDocumentSize(doc.uri)
+        val sizeBytes = source.sizeBytes(doc.uri)
+        val cacheDir = withContext(Dispatchers.IO) { context.cacheDir }
         if (!vm.isCurrent(loadToken, documentUri)) {
             return
         }
         PreviewDiskCoordinator.attach(
             pdfView = binding.pdfView,
-            cacheDir = context.cacheDir,
+            cacheDir = cacheDir,
             fileHash = fileHash,
             pageCount = binding.pdfView.getPageCount(),
             sizeBytes = sizeBytes,
@@ -591,30 +549,19 @@ class DocumentLoader(
         )
     }
 
-    private suspend fun resolveDocumentSize(uri: Uri?): Long? {
-        if (uri == null) {
-            return null
-        }
-        return withContext(Dispatchers.IO) {
-            OnlineDocumentStore.fileFor(context, uri.toString())?.let { return@withContext it.length() }
-            runCatching {
-                when (uri.scheme) {
-                    ContentResolver.SCHEME_CONTENT ->
-                        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                            val index = cursor.getColumnIndex(OpenableColumns.SIZE)
-                            if (cursor.moveToFirst() && index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else null
-                        }
-                    ContentResolver.SCHEME_FILE -> uri.path?.let { path -> File(path).length().takeIf { it > 0 } }
-                    else -> null
-                }
-            }.getOrNull()
-        }
-    }
-
     private fun reportLoadPageError(page: Int, error: Throwable) {
         val message = context.resources.getString(R.string.cannot_load_page) + page + " " + error
         AppSnackbar.make(binding.root, message, Snackbar.LENGTH_LONG).show()
         Log.e(TAG, message)
+    }
+
+    private fun scheduleLoadProgress(loadToken: Long, documentUri: Uri?) {
+        scope.launch {
+            delay(LOCAL_LOAD_PROGRESS_DELAY_MS)
+            if (vm.isCurrent(loadToken, documentUri) && state == LoadState.Loading) {
+                ui.showProgress()
+            }
+        }
     }
 
     private fun hideProgressBar(loadToken: Long, documentUri: Uri?) {
@@ -625,8 +572,62 @@ class DocumentLoader(
 
     private companion object {
         const val TAG = "DocumentLoader"
-        const val TILE_CACHE_PIXEL_BUDGET = 2 * 120 * 256 * 256
-        const val MIN_TILE_CACHE_SIZE = 24
-        const val MAX_TILE_CACHE_SIZE = 480
+        const val LOCAL_LOAD_PROGRESS_DELAY_MS = 150L
     }
+}
+
+internal fun Uri.isOnlineDocument(): Boolean {
+    val scheme = scheme
+    return scheme.isOnlinePdfScheme() || scheme?.contains("org.nextcloud.documents") == true
+}
+
+internal data class IdentityDecision(
+    val hash: String?,
+    val clearFileHash: Boolean,
+    val resetReadingDirection: Boolean,
+    val resetDocument: Boolean,
+    val useHashlessPath: Boolean,
+)
+
+internal fun decideIdentity(
+    revalidating: Boolean,
+    previousHash: String?,
+    resolvedHash: String?,
+    canRecord: Boolean,
+    hasUri: Boolean,
+    pageNumber: Int,
+): IdentityDecision {
+    val hash = if (revalidating) resolvedHash else previousHash ?: resolvedHash
+    return IdentityDecision(
+        hash = hash,
+        clearFileHash = revalidating && hash == null,
+        resetReadingDirection = revalidating && (hash == null || canRecord),
+        resetDocument = previousHash != null && hash != null && hash != previousHash && hasUri,
+        useHashlessPath = hash == null && pageNumber == 0,
+    )
+}
+
+internal data class DocumentOpeningDecision(
+    val currentPage: Int,
+    val restoreStoredPage: Boolean,
+    val suppressPositionPersist: Boolean,
+) {
+    fun pageToOpen(storedPage: Int = currentPage): Int = if (restoreStoredPage) storedPage else currentPage
+}
+
+internal fun decideDocumentOpening(
+    pageNumber: Int,
+    hash: String?,
+    alwaysOpenAtFirstPage: Boolean,
+): DocumentOpeningDecision {
+    val override = pageNumber == 0 && alwaysOpenAtFirstPage
+    return DocumentOpeningDecision(pageNumber, pageNumber == 0 && hash != null && !override, override)
+}
+
+internal data class TileRenderingPreferences(val partSize: Float, val cacheSize: Int)
+
+internal fun tileRenderingPreferences(partSize: Float): TileRenderingPreferences {
+    val tileCachePixelBudget = 2 * 120 * 256 * 256
+    val tilePixels = partSize * partSize
+    return TileRenderingPreferences(partSize, (tileCachePixelBudget / tilePixels).toInt().coerceIn(24, 480))
 }

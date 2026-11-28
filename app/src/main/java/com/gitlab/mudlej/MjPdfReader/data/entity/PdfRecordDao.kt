@@ -8,11 +8,14 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import java.time.LocalDateTime
+import kotlinx.coroutines.flow.Flow
 
 data class TextModeReflowOverride(
     val textModeJoinParagraphs: Boolean?,
     val textModeDetectHeadings: Boolean?,
     val textModeCodeBlocks: Boolean?,
+    val textModeHidePageHeadersAndFooters: Boolean?,
+    val textModeShowImages: Boolean?,
 )
 
 @Dao
@@ -20,6 +23,9 @@ interface PdfRecordDao {
 
     @Query("SELECT * FROM PdfRecord")
     fun findAll(): List<PdfRecord>
+
+    @Query("SELECT * FROM PdfRecord")
+    fun observeAll(): Flow<List<PdfRecord>>
 
     @Query("SELECT * FROM PdfRecord WHERE hash = :fileHash LIMIT 1")
     fun findByHash(fileHash: String): PdfRecord?
@@ -60,6 +66,18 @@ interface PdfRecordDao {
     @Query("UPDATE PdfRecord SET uri = :uri, fileName = :fileName, lastOpened = :lastOpened WHERE hash = :fileHash")
     fun updateIdentity(fileHash: String, uri: android.net.Uri, fileName: String, lastOpened: LocalDateTime): Int
 
+    @Query("""
+        UPDATE PdfRecord SET uri = :uri, fileName = :fileName
+        WHERE hash = :fileHash AND uri = :previousUri AND sourceUri IS :previousSourceUri
+    """)
+    fun repairIdentity(
+        fileHash: String,
+        previousUri: android.net.Uri,
+        previousSourceUri: String?,
+        uri: android.net.Uri,
+        fileName: String,
+    ): Int
+
     @Query("UPDATE OR REPLACE PdfRecord SET hash = :newHash WHERE hash = :oldHash")
     fun rekey(oldHash: String, newHash: String): Int
 
@@ -96,11 +114,18 @@ interface PdfRecordDao {
     @Query("UPDATE PdfRecord SET detectedReadingDirection = :direction WHERE hash = :fileHash")
     fun updateDetectedReadingDirection(fileHash: String, direction: String): Int
 
-    @Query("SELECT textModeJoinParagraphs, textModeDetectHeadings, textModeCodeBlocks FROM PdfRecord WHERE hash = :fileHash LIMIT 1")
+    @Query("SELECT textModeJoinParagraphs, textModeDetectHeadings, textModeCodeBlocks, textModeHidePageHeadersAndFooters, textModeShowImages FROM PdfRecord WHERE hash = :fileHash LIMIT 1")
     fun findTextModeReflow(fileHash: String): TextModeReflowOverride?
 
-    @Query("UPDATE PdfRecord SET textModeJoinParagraphs = :joinParagraphs, textModeDetectHeadings = :detectHeadings, textModeCodeBlocks = :codeBlocks WHERE hash = :fileHash")
-    fun updateTextModeReflow(fileHash: String, joinParagraphs: Boolean?, detectHeadings: Boolean?, codeBlocks: Boolean?): Int
+    @Query("UPDATE PdfRecord SET textModeJoinParagraphs = :joinParagraphs, textModeDetectHeadings = :detectHeadings, textModeCodeBlocks = :codeBlocks, textModeHidePageHeadersAndFooters = :hidePageHeadersAndFooters, textModeShowImages = :showImages WHERE hash = :fileHash")
+    fun updateTextModeReflow(
+        fileHash: String,
+        joinParagraphs: Boolean?,
+        detectHeadings: Boolean?,
+        codeBlocks: Boolean?,
+        hidePageHeadersAndFooters: Boolean?,
+        showImages: Boolean?,
+    ): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insert(saveLocations: PdfRecord)

@@ -1,4 +1,4 @@
-// Copyright 2014 The PDFium Authors
+// Copyright 2014 PDFium Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
@@ -9,7 +9,7 @@
 
 #include <stdint.h>
 
-// NOLINTNEXTLINE(build/include_directory)
+// NOLINTNEXTLINE(build/include)
 #include "fpdfview.h"
 
 #define FPDF_ARGB(a, r, g, b)                                      \
@@ -126,38 +126,6 @@ FPDF_EXPORT FPDF_PAGE FPDF_CALLCONV FPDFPage_New(FPDF_DOCUMENT document,
 FPDF_EXPORT void FPDF_CALLCONV FPDFPage_Delete(FPDF_DOCUMENT document,
                                                int page_index);
 
-// Experimental API.
-// Move the given pages to a new index position.
-//
-//  page_indices     - the ordered list of pages to move. No duplicates allowed.
-//  page_indices_len - the number of elements in |page_indices|
-//  dest_page_index  - the new index position to which the pages in
-//                     |page_indices| are moved.
-//
-// Returns TRUE on success. If it returns FALSE, the document may be left in an
-// indeterminate state.
-//
-// Example: The PDF document starts out with pages [A, B, C, D], with indices
-// [0, 1, 2, 3].
-//
-// >  Move(doc, [3, 2], 2, 1); // returns true
-// >  // The document has pages [A, D, C, B].
-// >
-// >  Move(doc, [0, 4, 3], 3, 1); // returns false
-// >  // Returned false because index 4 is out of range.
-// >
-// >  Move(doc, [0, 3, 1], 3, 2); // returns false
-// >  // Returned false because index 2 is out of range for 3 page indices.
-// >
-// >  Move(doc, [2, 2], 2, 0); // returns false
-// >  // Returned false because [2, 2] contains duplicates.
-//
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDF_MovePages(FPDF_DOCUMENT document,
-               const int* page_indices,
-               unsigned long page_indices_len,
-               int dest_page_index);
-
 // Get the rotation of |page|.
 //
 //   page - handle to a page
@@ -167,8 +135,6 @@ FPDF_MovePages(FPDF_DOCUMENT document,
 //   1 - Rotated 90 degrees clockwise.
 //   2 - Rotated 180 degrees clockwise.
 //   3 - Rotated 270 degrees clockwise.
-//
-// Or returns -1 on error.
 FPDF_EXPORT int FPDF_CALLCONV FPDFPage_GetRotation(FPDF_PAGE page);
 
 // Set rotation for |page|.
@@ -181,50 +147,26 @@ FPDF_EXPORT int FPDF_CALLCONV FPDFPage_GetRotation(FPDF_PAGE page);
 //              3 - Rotated 270 degrees clockwise.
 FPDF_EXPORT void FPDF_CALLCONV FPDFPage_SetRotation(FPDF_PAGE page, int rotate);
 
-// Insert |page_object| into |page|.
+// Insert |page_obj| into |page|.
 //
-//   page        - Handle to a page.
-//   page_object - Handle to a page object. FPDFPage_InsertObject() takes
-//                 ownership. Ownership of |page_object| transfers to |page| on
-//                 success. |page_object| is freed on failure. Null
-//                 |page_object| causes a failure.
-//
-// Returns true if successful.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPage_InsertObject(FPDF_PAGE page, FPDF_PAGEOBJECT page_object);
-
-// Insert |page_object| into |page| at the specified |index|.
-//
-//   page        - handle to a page
-//   page_object - handle to a page object as previously obtained by
-//                 FPDFPageObj_CreateNew{Path|Rect}() or
-//                 FPDFPageObj_New{Text|Image}Obj(). Ownership of the object
-//                 is transferred back to PDFium.
-//   index       - the index position to insert the object at. If index equals
-//                 the current object count, the object will be appended to the
-//                 end. If index is greater than the object count, the function
-//                 will fail and return false.
-//
-// Returns true if successful.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPage_InsertObjectAtIndex(FPDF_PAGE page,
-                             FPDF_PAGEOBJECT page_object,
-                             size_t index);
+//   page     - handle to a page
+//   page_obj - handle to a page object. The |page_obj| will be automatically
+//              freed.
+FPDF_EXPORT void FPDF_CALLCONV FPDFPage_InsertObject(FPDF_PAGE page,
+                                                     FPDF_PAGEOBJECT page_obj);
 
 // Experimental API.
-// Remove |page_object| from |page|.
+// Remove |page_obj| from |page|.
 //
-//   page        - handle to a page
-//   page_object - handle to a page object to be removed.
+//   page     - handle to a page
+//   page_obj - handle to a page object to be removed.
 //
 // Returns TRUE on success.
 //
 // Ownership is transferred to the caller. Call FPDFPageObj_Destroy() to free
 // it.
-// Note that when removing a |page_object| of type FPDF_PAGEOBJ_TEXT, all
-// FPDF_TEXTPAGE handles for |page| are no longer valid.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPage_RemoveObject(FPDF_PAGE page, FPDF_PAGEOBJECT page_object);
+FPDFPage_RemoveObject(FPDF_PAGE page, FPDF_PAGEOBJECT page_obj);
 
 // Get number of page objects inside |page|.
 //
@@ -259,14 +201,14 @@ FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPage_HasTransparency(FPDF_PAGE page);
 // |FPDFPage_GenerateContent| or any changes to |page| will be lost.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPage_GenerateContent(FPDF_PAGE page);
 
-// Destroy |page_object| by releasing its resources. |page_object| must have
-// been created by FPDFPageObj_CreateNew{Path|Rect}() or
+// Destroy |page_obj| by releasing its resources. |page_obj| must have been
+// created by FPDFPageObj_CreateNew{Path|Rect}() or
 // FPDFPageObj_New{Text|Image}Obj(). This function must be called on
 // newly-created objects if they are not added to a page through
 // FPDFPage_InsertObject() or to an annotation through FPDFAnnot_AppendObject().
 //
-//   page_object - handle to a page object.
-FPDF_EXPORT void FPDF_CALLCONV FPDFPageObj_Destroy(FPDF_PAGEOBJECT page_object);
+//   page_obj - handle to a page object.
+FPDF_EXPORT void FPDF_CALLCONV FPDFPageObj_Destroy(FPDF_PAGEOBJECT page_obj);
 
 // Checks if |page_object| contains transparency.
 //
@@ -283,38 +225,6 @@ FPDFPageObj_HasTransparency(FPDF_PAGEOBJECT page_object);
 // Returns one of the FPDF_PAGEOBJ_* values on success, FPDF_PAGEOBJ_UNKNOWN on
 // error.
 FPDF_EXPORT int FPDF_CALLCONV FPDFPageObj_GetType(FPDF_PAGEOBJECT page_object);
-
-// Experimental API.
-// Gets active state for |page_object| within page.
-//
-//   page_object - handle to a page object.
-//   active      - pointer to variable that will receive if the page object is
-//                 active. This is a required parameter. Not filled if FALSE
-//                 is returned.
-//
-// For page objects where |active| is filled with FALSE, the |page_object| is
-// treated as if it wasn't in the document even though it is still held
-// internally.
-//
-// Returns TRUE if the operation succeeded, FALSE if it failed.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPageObj_GetIsActive(FPDF_PAGEOBJECT page_object, FPDF_BOOL* active);
-
-// Experimental API.
-// Sets if |page_object| is active within page.
-//
-//   page_object - handle to a page object.
-//   active      - a boolean specifying if the object is active.
-//
-// Returns TRUE on success.
-//
-// Page objects all start in the active state by default, and remain in that
-// state unless this function is called.
-//
-// When |active| is false, this makes the |page_object| be treated as if it
-// wasn't in the document even though it is still held internally.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPageObj_SetIsActive(FPDF_PAGEOBJECT page_object, FPDF_BOOL active);
 
 // Transform |page_object| by the given matrix.
 //
@@ -340,21 +250,6 @@ FPDFPageObj_Transform(FPDF_PAGEOBJECT page_object,
                       double f);
 
 // Experimental API.
-// Transform |page_object| by the given matrix.
-//
-//   page_object - handle to a page object.
-//   matrix      - the transform matrix.
-//
-// Returns TRUE on success.
-//
-// This can be used to scale, rotate, shear and translate the |page_object|.
-// It is an improved version of FPDFPageObj_Transform() that does not do
-// unnecessary double to float conversions, and only uses 1 parameter for the
-// matrix. It also returns whether the operation succeeded or not.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPageObj_TransformF(FPDF_PAGEOBJECT page_object, const FS_MATRIX* matrix);
-
-// Experimental API.
 // Get the transform matrix of a page object.
 //
 //   page_object - handle to a page object.
@@ -364,11 +259,6 @@ FPDFPageObj_TransformF(FPDF_PAGEOBJECT page_object, const FS_MATRIX* matrix);
 //   |a c e|
 //   |b d f|
 // and used to scale, rotate, shear and translate the page object.
-//
-// For page objects outside form objects, the matrix values are relative to the
-// page that contains it.
-// For page objects inside form objects, the matrix values are relative to the
-// form that contains it.
 //
 // Returns TRUE on success.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
@@ -387,7 +277,7 @@ FPDFPageObj_GetMatrix(FPDF_PAGEOBJECT page_object, FS_MATRIX* matrix);
 //
 // Returns TRUE on success.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPageObj_SetMatrix(FPDF_PAGEOBJECT page_object, const FS_MATRIX* matrix);
+FPDFPageObj_SetMatrix(FPDF_PAGEOBJECT path, const FS_MATRIX* matrix);
 
 // Transform all annotations in |page|.
 //
@@ -418,15 +308,6 @@ FPDF_EXPORT void FPDF_CALLCONV FPDFPage_TransformAnnots(FPDF_PAGE page,
 // Returns a handle to a new image object.
 FPDF_EXPORT FPDF_PAGEOBJECT FPDF_CALLCONV
 FPDFPageObj_NewImageObj(FPDF_DOCUMENT document);
-
-// Experimental API.
-// Get the marked content ID for the object.
-//
-//   page_object - handle to a page object.
-//
-// Returns the page object's marked content ID, or -1 on error.
-FPDF_EXPORT int FPDF_CALLCONV
-FPDFPageObj_GetMarkedContentID(FPDF_PAGEOBJECT page_object);
 
 // Experimental API.
 // Get number of content marks in |page_object|.
@@ -465,22 +346,6 @@ FPDF_EXPORT FPDF_PAGEOBJECTMARK FPDF_CALLCONV
 FPDFPageObj_AddMark(FPDF_PAGEOBJECT page_object, FPDF_BYTESTRING name);
 
 // Experimental API.
-// Add an existing content mark to a |page_object|. If consecutive page objects
-// have the same |mark|, the generated PDF will contain a single mark that spans
-// all of them. If the page objects are not consecutive, multiple copies of the
-// |mark| are inserted in the PDF.
-//
-//   page_object - handle to a page object.
-//   mark        - handle to a mark object.
-//
-// Returns true on success, or false on failure. The handles are all owned by
-// the library. The |page_object| and |mark| params must be associated with the
-// same document.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPageObj_AddExistingMark(FPDF_PAGEOBJECT page_object,
-                            FPDF_PAGEOBJECTMARK mark);
-
-// Experimental API.
 // Removes a content |mark| from a |page_object|.
 // The mark handle will be invalid after the removal.
 //
@@ -496,18 +361,17 @@ FPDFPageObj_RemoveMark(FPDF_PAGEOBJECT page_object, FPDF_PAGEOBJECTMARK mark);
 //
 //   mark       - handle to a content mark.
 //   buffer     - buffer for holding the returned name in UTF-16LE. This is only
-//                modified if |buflen| is large enough to store the name.
+//                modified if |buflen| is longer than the length of the name.
 //                Optional, pass null to just retrieve the size of the buffer
 //                needed.
-//   buflen     - length of the buffer in bytes.
+//   buflen     - length of the buffer.
 //   out_buflen - pointer to variable that will receive the minimum buffer size
-//                in bytes to contain the name. This is a required parameter.
-//                Not filled if FALSE is returned.
+//                to contain the name. Not filled if FALSE is returned.
 //
 // Returns TRUE if the operation succeeded, FALSE if it failed.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 FPDFPageObjMark_GetName(FPDF_PAGEOBJECTMARK mark,
-                        FPDF_WCHAR* buffer,
+                        void* buffer,
                         unsigned long buflen,
                         unsigned long* out_buflen);
 
@@ -527,19 +391,18 @@ FPDFPageObjMark_CountParams(FPDF_PAGEOBJECTMARK mark);
 //   mark       - handle to a content mark.
 //   index      - index of the property.
 //   buffer     - buffer for holding the returned key in UTF-16LE. This is only
-//                modified if |buflen| is large enough to store the key.
+//                modified if |buflen| is longer than the length of the key.
 //                Optional, pass null to just retrieve the size of the buffer
 //                needed.
-//   buflen     - length of the buffer in bytes.
+//   buflen     - length of the buffer.
 //   out_buflen - pointer to variable that will receive the minimum buffer size
-//                in bytes to contain the name. This is a required parameter.
-//                Not filled if FALSE is returned.
+//                to contain the key. Not filled if FALSE is returned.
 //
 // Returns TRUE if the operation was successful, FALSE otherwise.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 FPDFPageObjMark_GetParamKey(FPDF_PAGEOBJECTMARK mark,
                             unsigned long index,
-                            FPDF_WCHAR* buffer,
+                            void* buffer,
                             unsigned long buflen,
                             unsigned long* out_buflen);
 
@@ -571,40 +434,24 @@ FPDFPageObjMark_GetParamIntValue(FPDF_PAGEOBJECTMARK mark,
                                  int* out_value);
 
 // Experimental API.
-// Get the value of a number property in a content mark by key as float.
-// FPDFPageObjMark_GetParamValueType() should have returned FPDF_OBJECT_NUMBER
-// for this property.
-//
-//   mark      - handle to a content mark.
-//   key       - string key of the property.
-//   out_value - pointer to variable that will receive the value. Not filled if
-//               false is returned.
-//
-// Returns TRUE if the key maps to a number value, FALSE otherwise.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPageObjMark_GetParamFloatValue(FPDF_PAGEOBJECTMARK mark,
-                                   FPDF_BYTESTRING key,
-                                   float* out_value);
-
-// Experimental API.
 // Get the value of a string property in a content mark by key.
 //
 //   mark       - handle to a content mark.
 //   key        - string key of the property.
 //   buffer     - buffer for holding the returned value in UTF-16LE. This is
-//                only modified if |buflen| is large enough to store the value.
+//                only modified if |buflen| is longer than the length of the
+//                value.
 //                Optional, pass null to just retrieve the size of the buffer
 //                needed.
-//   buflen     - length of the buffer in bytes.
+//   buflen     - length of the buffer.
 //   out_buflen - pointer to variable that will receive the minimum buffer size
-//                in bytes to contain the name. This is a required parameter.
-//                Not filled if FALSE is returned.
+//                to contain the value. Not filled if FALSE is returned.
 //
 // Returns TRUE if the key maps to a string/blob value, FALSE otherwise.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 FPDFPageObjMark_GetParamStringValue(FPDF_PAGEOBJECTMARK mark,
                                     FPDF_BYTESTRING key,
-                                    FPDF_WCHAR* buffer,
+                                    void* buffer,
                                     unsigned long buflen,
                                     unsigned long* out_buflen);
 
@@ -614,19 +461,18 @@ FPDFPageObjMark_GetParamStringValue(FPDF_PAGEOBJECTMARK mark,
 //   mark       - handle to a content mark.
 //   key        - string key of the property.
 //   buffer     - buffer for holding the returned value. This is only modified
-//                if |buflen| is large enough to store the value.
+//                if |buflen| is at least as long as the length of the value.
 //                Optional, pass null to just retrieve the size of the buffer
 //                needed.
-//   buflen     - length of the buffer in bytes.
+//   buflen     - length of the buffer.
 //   out_buflen - pointer to variable that will receive the minimum buffer size
-//                in bytes to contain the name. This is a required parameter.
-//                Not filled if FALSE is returned.
+//                to contain the value. Not filled if FALSE is returned.
 //
 // Returns TRUE if the key maps to a string/blob value, FALSE otherwise.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 FPDFPageObjMark_GetParamBlobValue(FPDF_PAGEOBJECTMARK mark,
                                   FPDF_BYTESTRING key,
-                                  unsigned char* buffer,
+                                  void* buffer,
                                   unsigned long buflen,
                                   unsigned long* out_buflen);
 
@@ -648,25 +494,6 @@ FPDFPageObjMark_SetIntParam(FPDF_DOCUMENT document,
                             FPDF_PAGEOBJECTMARK mark,
                             FPDF_BYTESTRING key,
                             int value);
-
-// Experimental API.
-// Set the value of a float property in a content mark by key. If a parameter
-// with key |key| exists, its value is set to |value|. Otherwise, it is added as
-// a new parameter.
-//
-//   document    - handle to the document.
-//   page_object - handle to the page object with the mark.
-//   mark        - handle to a content mark.
-//   key         - string key of the property.
-//   value       - float value to set.
-//
-// Returns TRUE if the operation succeeded, FALSE otherwise.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPageObjMark_SetFloatParam(FPDF_DOCUMENT document,
-                              FPDF_PAGEOBJECT page_object,
-                              FPDF_PAGEOBJECTMARK mark,
-                              FPDF_BYTESTRING key,
-                              float value);
 
 // Experimental API.
 // Set the value of a string property in a content mark by key. If a parameter
@@ -705,7 +532,7 @@ FPDFPageObjMark_SetBlobParam(FPDF_DOCUMENT document,
                              FPDF_PAGEOBJECT page_object,
                              FPDF_PAGEOBJECTMARK mark,
                              FPDF_BYTESTRING key,
-                             const unsigned char* value,
+                             void* value,
                              unsigned long value_len);
 
 // Experimental API.
@@ -820,7 +647,7 @@ FPDFImageObj_GetBitmap(FPDF_PAGEOBJECT image_object);
 // Get a bitmap rasterization of |image_object| that takes the image mask and
 // image matrix into account. To render correctly, the caller must provide the
 // |document| associated with |image_object|. If there is a |page| associated
-// with |image_object|, the caller should provide that as well.
+// with |image_object| the caller should provide that as well.
 // The returned bitmap will be owned by the caller, and FPDFBitmap_Destroy()
 // must be called on the returned bitmap when it is no longer needed.
 //
@@ -828,7 +655,7 @@ FPDFImageObj_GetBitmap(FPDF_PAGEOBJECT image_object);
 //   page         - handle to an optional page associated with |image_object|.
 //   image_object - handle to an image object.
 //
-// Returns the bitmap or NULL on failure.
+// Returns the bitmap.
 FPDF_EXPORT FPDF_BITMAP FPDF_CALLCONV
 FPDFImageObj_GetRenderedBitmap(FPDF_DOCUMENT document,
                                FPDF_PAGE page,
@@ -904,44 +731,6 @@ FPDFImageObj_GetImageMetadata(FPDF_PAGEOBJECT image_object,
                               FPDF_PAGE page,
                               FPDF_IMAGEOBJ_METADATA* metadata);
 
-// Experimental API.
-// Get the image size in pixels. Faster method to get only image size.
-//
-//   image_object - handle to an image object.
-//   width        - receives the image width in pixels; must not be NULL.
-//   height       - receives the image height in pixels; must not be NULL.
-//
-// Returns true if successful.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFImageObj_GetImagePixelSize(FPDF_PAGEOBJECT image_object,
-                               unsigned int* width,
-                               unsigned int* height);
-
-// Experimental API.
-// Get ICC profile decoded data of |image_object|. If the |image_object| is not
-// an image object or if it does not have an image, then the return value will
-// be false. It also returns false if the |image_object| has no ICC profile.
-// |buffer| is only modified if ICC profile exists and |buflen| is longer than
-// the length of the ICC profile decoded data.
-//
-//   image_object - handle to an image object; must not be NULL.
-//   page         - handle to the page containing |image_object|; must not be
-//                  NULL. Required for retrieving the image's colorspace.
-//   buffer       - Buffer to receive ICC profile data; may be NULL if querying
-//                  required size via |out_buflen|.
-//   buflen       - Length of the buffer in bytes. Ignored if |buffer| is NULL.
-//   out_buflen   - Pointer to receive the ICC profile data size in bytes; must
-//                  not be NULL. Will be set if this API returns true.
-//
-// Returns true if |out_buflen| is not null and an ICC profile exists for the
-// given |image_object|.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFImageObj_GetIccProfileDataDecoded(FPDF_PAGEOBJECT image_object,
-                                      FPDF_PAGE page,
-                                      uint8_t* buffer,
-                                      size_t buflen,
-                                      size_t* out_buflen);
-
 // Create a new path object at an initial position.
 //
 //   x - initial horizontal position.
@@ -972,32 +761,13 @@ FPDF_EXPORT FPDF_PAGEOBJECT FPDF_CALLCONV FPDFPageObj_CreateNewRect(float x,
 // right        - pointer where the right coordinate will be stored
 // top          - pointer where the top coordinate will be stored
 //
-// On success, returns TRUE and fills in the 4 coordinates.
+// Returns TRUE on success.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 FPDFPageObj_GetBounds(FPDF_PAGEOBJECT page_object,
                       float* left,
                       float* bottom,
                       float* right,
                       float* top);
-
-// Experimental API.
-// Get the quad points that bounds |page_object|.
-//
-// page_object  - handle to a page object.
-// quad_points  - pointer where the quadrilateral points will be stored.
-//
-// On success, returns TRUE and fills in |quad_points|.
-//
-// Similar to FPDFPageObj_GetBounds(), this returns the bounds of a page
-// object. When the object is rotated by a non-multiple of 90 degrees, this API
-// returns a tighter bound that cannot be represented with just the 4 sides of
-// a rectangle.
-//
-// Currently only works the following |page_object| types: FPDF_PAGEOBJ_TEXT and
-// FPDF_PAGEOBJ_IMAGE.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFPageObj_GetRotatedBounds(FPDF_PAGEOBJECT page_object,
-                             FS_QUADPOINTSF* quad_points);
 
 // Set the blend mode of |page_object|.
 //
@@ -1330,8 +1100,7 @@ FPDFPageObj_NewTextObj(FPDF_DOCUMENT document,
 // text_object  - handle to the text object.
 // text         - the UTF-16LE encoded string containing the text to be added.
 //
-// Returns TRUE on success. Fails if |text_object| is null or if |text| is
-// empty.
+// Returns TRUE on success
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 FPDFText_SetText(FPDF_PAGEOBJECT text_object, FPDF_WIDESTRING text);
 
@@ -1343,46 +1112,23 @@ FPDFText_SetText(FPDF_PAGEOBJECT text_object, FPDF_WIDESTRING text);
 // charcodes    - pointer to an array of charcodes to be added.
 // count        - number of elements in |charcodes|.
 //
-// Returns TRUE on success. Fails if |text_object| or |charcodes| is null, or
-// |count| is 0.
+// Returns TRUE on success
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 FPDFText_SetCharcodes(FPDF_PAGEOBJECT text_object,
                       const uint32_t* charcodes,
                       size_t count);
 
-// Experimental API.
-// Set the character positions for a text object.
-//
-// text_object  - handle to the text object.
-// positions    - pointer to an array of character positions to be set.
-// count        - number of elements in |positions|.
-//
-// The |positions| array specifies the position in points for each character
-// except the first one. The first character has an implied position value of 0.
-// All positions are relative to the origin of the text object. The direction is
-// either horizontal or vertical, depending on the direction of text in
-// |text_object|.
-//
-// For a text object with N characters, |count| must be N - 1. Therefore this
-// API fails when N <= 1.
-//
-// Returns TRUE on success.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFText_SetPositions(FPDF_PAGEOBJECT text_object,
-                      const float* positions,
-                      size_t count);
-
 // Returns a font object loaded from a stream of data. The font is loaded
-// into the document. Various font data structures, such as the ToUnicode data,
-// are auto-generated based on the inputs.
+// into the document.
 //
-// document  - handle to the document.
-// data      - the stream of font data, which will be copied by the font object.
-// size      - the size of the font data, in bytes.
-// font_type - FPDF_FONT_TYPE1 or FPDF_FONT_TRUETYPE depending on the font type.
-// cid       - a boolean specifying if the font is a CID font or not.
+// document   - handle to the document.
+// data       - the stream of data, which will be copied by the font object.
+// size       - size of the stream, in bytes.
+// font_type  - FPDF_FONT_TYPE1 or FPDF_FONT_TRUETYPE depending on the font
+// type.
+// cid        - a boolean specifying if the font is a CID font or not.
 //
-// The loaded font can be closed using FPDFFont_Close().
+// The loaded font can be closed using FPDFFont_Close.
 //
 // Returns NULL on failure
 FPDF_EXPORT FPDF_FONT FPDF_CALLCONV FPDFText_LoadFont(FPDF_DOCUMENT document,
@@ -1399,35 +1145,11 @@ FPDF_EXPORT FPDF_FONT FPDF_CALLCONV FPDFText_LoadFont(FPDF_DOCUMENT document,
 // document   - handle to the document.
 // font       - string containing the font name, without spaces.
 //
-// The loaded font can be closed using FPDFFont_Close().
+// The loaded font can be closed using FPDFFont_Close.
 //
 // Returns NULL on failure.
 FPDF_EXPORT FPDF_FONT FPDF_CALLCONV
 FPDFText_LoadStandardFont(FPDF_DOCUMENT document, FPDF_BYTESTRING font);
-
-// Experimental API.
-// Returns a font object loaded from a stream of data for a type 2 CID font. The
-// font is loaded into the document. Unlike FPDFText_LoadFont(), the ToUnicode
-// data and the CIDToGIDMap data are caller provided, instead of auto-generated.
-//
-// document                 - handle to the document.
-// font_data                - the stream of font data, which will be copied by
-//                            the font object.
-// font_data_size           - the size of the font data, in bytes.
-// to_unicode_cmap          - the ToUnicode data.
-// cid_to_gid_map_data      - the stream of CIDToGIDMap data.
-// cid_to_gid_map_data_size - the size of the CIDToGIDMap data, in bytes.
-//
-// The loaded font can be closed using FPDFFont_Close().
-//
-// Returns NULL on failure.
-FPDF_EXPORT FPDF_FONT FPDF_CALLCONV
-FPDFText_LoadCidType2Font(FPDF_DOCUMENT document,
-                          const uint8_t* font_data,
-                          uint32_t font_data_size,
-                          FPDF_BYTESTRING to_unicode_cmap,
-                          const uint8_t* cid_to_gid_map_data,
-                          uint32_t cid_to_gid_map_data_size);
 
 // Get the font size of a text object.
 //
@@ -1438,19 +1160,6 @@ FPDFText_LoadCidType2Font(FPDF_DOCUMENT document,
 // Returns TRUE on success.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 FPDFTextObj_GetFontSize(FPDF_PAGEOBJECT text, float* size);
-
-// Experimental API.
-// Set the font size of a text object.
-//
-//   text - handle to a text page object.
-//   size - the new font size, measured in points (1/72 inch). Must be
-//          non-negative; zero is permitted to mirror
-//          FPDFPageObj_NewTextObj() with size 0.
-//
-// Returns TRUE on success. Returns FALSE when |text| is not a text
-// page object, or when |size| is negative.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFTextObj_SetFontSize(FPDF_PAGEOBJECT text, float size);
 
 // Close a loaded PDF font.
 //
@@ -1510,25 +1219,6 @@ FPDFTextObj_GetText(FPDF_PAGEOBJECT text_object,
                     unsigned long length);
 
 // Experimental API.
-// Get a bitmap rasterization of |text_object|. To render correctly, the caller
-// must provide the |document| associated with |text_object|. If there is a
-// |page| associated with |text_object|, the caller should provide that as well.
-// The returned bitmap will be owned by the caller, and FPDFBitmap_Destroy()
-// must be called on the returned bitmap when it is no longer needed.
-//
-//   document    - handle to a document associated with |text_object|.
-//   page        - handle to an optional page associated with |text_object|.
-//   text_object - handle to a text object.
-//   scale       - the scaling factor, which must be greater than 0.
-//
-// Returns the bitmap or NULL on failure.
-FPDF_EXPORT FPDF_BITMAP FPDF_CALLCONV
-FPDFTextObj_GetRenderedBitmap(FPDF_DOCUMENT document,
-                              FPDF_PAGE page,
-                              FPDF_PAGEOBJECT text_object,
-                              float scale);
-
-// Experimental API.
 // Get the font of a text object.
 //
 // text - the handle to the text object.
@@ -1537,39 +1227,20 @@ FPDFTextObj_GetRenderedBitmap(FPDF_DOCUMENT document,
 FPDF_EXPORT FPDF_FONT FPDF_CALLCONV FPDFTextObj_GetFont(FPDF_PAGEOBJECT text);
 
 // Experimental API.
-// Get the base name of a font.
-//
-// font   - the handle to the font object.
-// buffer - the address of a buffer that receives the base font name.
-// length - the size, in bytes, of |buffer|.
-//
-// Returns the number of bytes in the base name (including the trailing NUL
-// character) on success, 0 on error. The base name is typically the font's
-// PostScript name. See descriptions of "BaseFont" in ISO 32000-1:2008 spec.
-//
-// Regardless of the platform, the |buffer| is always in UTF-8 encoding.
-// If |length| is less than the returned length, or |buffer| is NULL, |buffer|
-// will not be modified.
-FPDF_EXPORT size_t FPDF_CALLCONV FPDFFont_GetBaseFontName(FPDF_FONT font,
-                                                          char* buffer,
-                                                          size_t length);
-
-// Experimental API.
-// Get the family name of a font.
+// Get the font name of a font.
 //
 // font   - the handle to the font object.
 // buffer - the address of a buffer that receives the font name.
 // length - the size, in bytes, of |buffer|.
 //
-// Returns the number of bytes in the family name (including the trailing NUL
+// Returns the number of bytes in the font name (including the trailing NUL
 // character) on success, 0 on error.
 //
 // Regardless of the platform, the |buffer| is always in UTF-8 encoding.
 // If |length| is less than the returned length, or |buffer| is NULL, |buffer|
 // will not be modified.
-FPDF_EXPORT size_t FPDF_CALLCONV FPDFFont_GetFamilyName(FPDF_FONT font,
-                                                        char* buffer,
-                                                        size_t length);
+FPDF_EXPORT unsigned long FPDF_CALLCONV
+FPDFFont_GetFontName(FPDF_FONT font, char* buffer, unsigned long length);
 
 // Experimental API.
 // Get the decoded data from the |font| object.
@@ -1728,21 +1399,6 @@ FPDFFormObj_CountObjects(FPDF_PAGEOBJECT form_object);
 // Returns the handle to the page object, or NULL on error.
 FPDF_EXPORT FPDF_PAGEOBJECT FPDF_CALLCONV
 FPDFFormObj_GetObject(FPDF_PAGEOBJECT form_object, unsigned long index);
-
-// Experimental API.
-//
-// Remove |page_object| from |form_object|.
-//
-//   form_object - handle to a form object.
-//   page_object - handle to a page object to be removed from the form.
-//
-// Returns TRUE on success.
-//
-// Ownership of the removed |page_object| is transferred to the caller.
-// Call FPDFPageObj_Destroy() on the removed page_object to free it.
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-FPDFFormObj_RemoveObject(FPDF_PAGEOBJECT form_object,
-                         FPDF_PAGEOBJECT page_object);
 
 #ifdef __cplusplus
 }  // extern "C"

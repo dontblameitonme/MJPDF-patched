@@ -4,9 +4,12 @@ package com.gitlab.mudlej.MjPdfReader.ui.reader.annotation
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import com.github.barteksc.pdfviewer.PDFView
+import com.github.barteksc.pdfviewer.ReplayMeasurement
 import com.github.barteksc.pdfviewer.preview.TagSource
+import com.gitlab.mudlej.MjPdfReader.BuildConfig
 import com.gitlab.mudlej.MjPdfReader.data.HistoryPolicy
 import com.gitlab.mudlej.MjPdfReader.data.annotation.AnnotationEdit
 import com.gitlab.mudlej.MjPdfReader.data.annotation.AnnotationJournal
@@ -48,8 +51,17 @@ class AnnotationController(
         vm.hasUnsavedAnnotations = true
     }
 
+    fun clearDirtyIfNothingIsLeft() {
+        if (!vm.hasUnsavedAnnotations || !vm.pendingAnnotationChanges.isEmpty ||
+            binding.pdfView.hasPendingStampPlacement()
+        ) return
+        clearJournal(resetContentTags = false)
+    }
+
     fun clearDirty() {
         vm.hasUnsavedAnnotations = false
+        vm.hasRecoverableUnsavedAnnotations = false
+        vm.hasUnrecoverableUnsavedAnnotations = false
     }
 
     fun setSaving(saving: Boolean) {
@@ -61,9 +73,14 @@ class AnnotationController(
         applyContentTag(edit)
         if (historyPolicy.canRecord()) {
             journal.append(uri, edit)
+            vm.hasRecoverableUnsavedAnnotations = true
+        } else {
+            vm.hasUnrecoverableUnsavedAnnotations = true
         }
         vm.sessionOwnedAnnotationKeys.add(SourceKey.of(uri))
         vm.hasUnsavedAnnotations = true
+        vm.pendingAnnotationChanges.record(edit)
+        clearDirtyIfNothingIsLeft()
     }
 
     fun resetContentTags() {
@@ -74,13 +91,6 @@ class AnnotationController(
         val hash = renderAffectingHash(edit) ?: return
         val previous = pageContentTags[edit.page] ?: 0
         pageContentTags[edit.page] = 31 * previous + hash
-    }
-
-    private fun renderAffectingHash(edit: AnnotationEdit): Int? = when (edit) {
-        is AnnotationEdit.AddSignature,
-        is AnnotationEdit.SetFieldText,
-        is AnnotationEdit.SetFieldChecked -> edit.toJsonLine().hashCode()
-        else -> null
     }
 
     fun hasJournal(uri: Uri?): Boolean {
@@ -104,6 +114,15 @@ class AnnotationController(
             pageContentTags.clear()
         }
         vm.hasUnsavedAnnotations = false
+        vm.hasRecoverableUnsavedAnnotations = false
+        vm.hasUnrecoverableUnsavedAnnotations = false
+    }
+
+    fun discardUnrecoverableDirtyState() {
+        vm.hasUnrecoverableUnsavedAnnotations = false
+        if (!vm.hasRecoverableUnsavedAnnotations) {
+            vm.hasUnsavedAnnotations = false
+        }
     }
 
     suspend fun replayJournal(): Boolean {
@@ -113,12 +132,53 @@ class AnnotationController(
             return false
         }
         withContext(Dispatchers.Main) {
-            pageContentTags.clear()
-            edits.forEach(::applyEdit)
+            if (BuildConfig.DEBUG && PDFView.isDebugStateEnabled()) {
+                replayMeasuredEdits(edits)
+            } else {
+                pageContentTags.clear()
+                edits.forEach(::applyEdit)
+            }
         }
         markSessionOwned(uri)
         vm.hasUnsavedAnnotations = true
+        vm.hasRecoverableUnsavedAnnotations = true
+        vm.pendingAnnotationChanges.reset()
+        edits.forEach(vm.pendingAnnotationChanges::record)
         return true
+    }
+
+    private fun replayMeasuredEdits(edits: List<AnnotationEdit>) {
+        val measurement = ReplayMeasurement.start(SystemClock.elapsedRealtimeNanos(), edits.size)
+        val replayStartNanos = SystemClock.elapsedRealtimeNanos()
+        var replayReturned = false
+        try {
+            pageContentTags.clear()
+            edits.forEachIndexed { index, edit ->
+                applyMeasuredEdit(edit, index, measurement)
+            }
+            replayReturned = true
+        } finally {
+            val durationNanos = SystemClock.elapsedRealtimeNanos() - replayStartNanos
+            val report = ReplayMeasurement.finish(
+                measurement,
+                durationNanos,
+                replayReturned,
+            )
+            report.lines().forEach { line -> Log.i(ReplayMeasurement.LOG_TAG, line) }
+        }
+    }
+
+    private fun applyMeasuredEdit(edit: AnnotationEdit, index: Int, measurement: ReplayMeasurement.Session) {
+        measurement.beginEdit(index, edit.javaClass.simpleName, edit.page)
+        val editStartNanos = SystemClock.elapsedRealtimeNanos()
+        var editReturned = false
+        try {
+            applyEdit(edit)
+            editReturned = true
+        } finally {
+            val durationNanos = SystemClock.elapsedRealtimeNanos() - editStartNanos
+            measurement.endEdit(index, durationNanos, editReturned)
+        }
     }
 
     private fun applyEdit(edit: AnnotationEdit) {
@@ -126,32 +186,78 @@ class AnnotationController(
         val pdfView = binding.pdfView
         val applied = when (edit) {
             is AnnotationEdit.Add ->
-                pdfView.addHighlightAnnotation(edit.page, edit.rects, edit.color, edit.contents, edit.group, edit.createdDate)
+                pdfView.addHighlightAnnotation(
+                    edit.page, edit.rects, edit.color, edit.contents, edit.group, edit.createdDate, edit.author,
+                    edit.underline,
+                )
             is AnnotationEdit.Recolor ->
-                pdfView.setHighlightAnnotationColor(highlightReference(edit.page, edit.group), edit.color)
+                pdfView.setHighlightAnnotationColor(
+                    highlightReference(edit.page, edit.group, edit.annotationIndex),
+                    edit.color,
+                )
             is AnnotationEdit.SetNote ->
-                pdfView.setHighlightAnnotationNote(highlightReference(edit.page, edit.group), edit.note, edit.modifiedDate)
+                pdfView.setHighlightAnnotationNote(
+                    highlightReference(edit.page, edit.group, edit.annotationIndex),
+                    edit.note,
+                    edit.modifiedDate,
+                )
+            is AnnotationEdit.SetStyle ->
+                pdfView.setHighlightAnnotationStyle(
+                    highlightReference(edit.page, edit.group, AnnotationEdit.NO_INDEX),
+                    edit.underline,
+                )
             is AnnotationEdit.Delete ->
-                pdfView.removeHighlightAnnotation(highlightReference(edit.page, edit.group))
+                pdfView.removeHighlightAnnotation(highlightReference(edit.page, edit.group, edit.annotationIndex))
             is AnnotationEdit.SetFieldText ->
                 pdfView.setFormFieldText(edit.page, edit.fieldIndex, edit.text)
             is AnnotationEdit.SetFieldChecked ->
                 pdfView.setFormFieldChecked(edit.page, edit.fieldIndex, edit.checked)
             is AnnotationEdit.AddSignature ->
                 pdfView.addSignature(edit.page, edit.rect, edit.strokes.toTypedArray(), edit.color, edit.strokeWidth)
+            is AnnotationEdit.AddNote ->
+                pdfView.addNote(edit.page, edit.rect, edit.color, edit.text, edit.group, edit.createdDate)
+            is AnnotationEdit.MoveNote ->
+                pdfView.setNoteRect(noteReference(edit.page, edit.group, edit.annotationIndex), edit.rect)
+            is AnnotationEdit.RecolorNote ->
+                pdfView.setNoteColor(noteReference(edit.page, edit.group, edit.annotationIndex), edit.color)
+            is AnnotationEdit.SetNoteText ->
+                pdfView.setNoteText(
+                    noteReference(edit.page, edit.group, edit.annotationIndex),
+                    edit.text,
+                    edit.modifiedDate,
+                )
+            is AnnotationEdit.DeleteNote ->
+                pdfView.removeNote(noteReference(edit.page, edit.group, edit.annotationIndex))
         }
         if (!applied) {
             Log.w(TAG, "applyEdit: skipped ${edit.javaClass.simpleName} on page ${edit.page}")
         }
     }
 
-    private fun highlightReference(page: Int, group: String): PDFView.HighlightAnnotation {
-        return PDFView.HighlightAnnotation(page, -1, group, null, "")
+    private fun noteReference(page: Int, group: String, annotationIndex: Int): PDFView.PageNote {
+        return PDFView.PageNote(page, annotationIndex, group, null, null, 0, "", "", "", true)
+    }
+
+    private fun highlightReference(page: Int, group: String, annotationIndex: Int): PDFView.HighlightAnnotation {
+        return PDFView.HighlightAnnotation(page, annotationIndex, group, null, "")
     }
 
     companion object {
         private const val TAG = "AnnotationController"
 
         fun sourceKey(uri: Uri): String = SourceKey.of(uri)
+
+        internal fun renderAffectingHash(edit: AnnotationEdit): Int? = when (edit) {
+            is AnnotationEdit.AddSignature,
+            is AnnotationEdit.AddNote,
+            is AnnotationEdit.MoveNote,
+            is AnnotationEdit.RecolorNote,
+            is AnnotationEdit.DeleteNote,
+            is AnnotationEdit.SetFieldText,
+            is AnnotationEdit.SetFieldChecked -> edit.toJsonLine().hashCode()
+            is AnnotationEdit.Recolor -> edit.takeIf { it.annotationIndex >= 0 }?.toJsonLine()?.hashCode()
+            is AnnotationEdit.Delete -> edit.takeIf { it.annotationIndex >= 0 }?.toJsonLine()?.hashCode()
+            else -> null
+        }
     }
 }

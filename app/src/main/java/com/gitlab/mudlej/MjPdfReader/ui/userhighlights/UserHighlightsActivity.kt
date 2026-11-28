@@ -3,7 +3,7 @@
 package com.gitlab.mudlej.MjPdfReader.ui.userhighlights
 
 import android.content.Intent
-import android.graphics.drawable.GradientDrawable
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Bundle
 import android.view.Menu
@@ -15,25 +15,33 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.debug.DebugRootDescription
 import com.gitlab.mudlej.MjPdfReader.core.io.appDateTimeFormatter
 import com.gitlab.mudlej.MjPdfReader.core.io.convertDateString
+import com.gitlab.mudlej.MjPdfReader.core.io.localizeDate
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
 import com.gitlab.mudlej.MjPdfReader.core.ui.attachFilterSearchView
 import com.gitlab.mudlej.MjPdfReader.core.ui.configureSearchIcon
+import com.gitlab.mudlej.MjPdfReader.core.ui.launchPicker
 import com.gitlab.mudlej.MjPdfReader.core.ui.setupScreenChrome
 import com.gitlab.mudlej.MjPdfReader.core.ui.applyIncognitoNightModeFromIntent
 import com.gitlab.mudlej.MjPdfReader.core.ui.applyIncognitoOverlayFromIntent
-import com.gitlab.mudlej.MjPdfReader.core.ui.tintIconsForChrome
+import com.gitlab.mudlej.MjPdfReader.core.ui.showOptionalIcons
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityUserHighlightsBinding
+import com.gitlab.mudlej.MjPdfReader.databinding.ItemHighlightColorChipBinding
 import com.gitlab.mudlej.MjPdfReader.pdf.ExtractorScreen
 import com.gitlab.mudlej.MjPdfReader.pdf.PDF
 import com.gitlab.mudlej.MjPdfReader.pdf.PdfExtractor
 import com.gitlab.mudlej.MjPdfReader.pdf.SweptHighlight
 import com.gitlab.mudlej.MjPdfReader.pdf.sweepPageHighlights
-import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.HighlightPalette
+import com.gitlab.mudlej.MjPdfReader.ui.lists.ListStateView
 import com.gitlab.mudlej.MjPdfReader.ui.tableofcontents.TableOfContentsPathResolver
 import com.gitlab.mudlej.MjPdfReader.ui.usernotes.UserNoteAdapter
-import com.google.android.material.chip.Chip
+import com.gitlab.mudlej.MjPdfReader.ui.usernotes.annotationComparator
+import com.gitlab.mudlej.MjPdfReader.ui.usernotes.filterAnnotations
+import com.gitlab.mudlej.MjPdfReader.ui.usernotes.buildAnnotationExport
+import com.gitlab.mudlej.MjPdfReader.ui.usernotes.AnnotationExportLabels
+import com.gitlab.mudlej.MjPdfReader.ui.usernotes.annotationColorLabel
 import com.google.android.material.snackbar.Snackbar
 import com.shockwave.pdfium.PdfDocument
 import kotlinx.coroutines.Dispatchers
@@ -41,11 +49,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import java.time.LocalDateTime
-import java.util.Locale
 
 class UserHighlightsActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityUserHighlightsBinding
+    private lateinit var listState: ListStateView
     private lateinit var pdfExtractor: PdfExtractor
     private val extractorScreen = ExtractorScreen(this)
     private val highlightAdapter = UserNoteAdapter(::onHighlightClicked, notesMode = false)
@@ -69,6 +77,9 @@ class UserHighlightsActivity : AppCompatActivity() {
         applyIncognitoOverlayFromIntent()
         binding = ActivityUserHighlightsBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        listState = ListStateView(binding.listState)
+        listState.showLoading()
+        DebugRootDescription.attachLayoutDirection(binding.root)
         setupScreenChrome()
         title = getString(R.string.user_highlights_title)
 
@@ -129,7 +140,6 @@ class UserHighlightsActivity : AppCompatActivity() {
                     val snapshot = collected.toList()
                     withContext(Dispatchers.Main) {
                         highlights = snapshot
-                        binding.message.visibility = View.GONE
                         refreshDisplayedHighlights()
                         refreshMenu()
                     }
@@ -142,8 +152,6 @@ class UserHighlightsActivity : AppCompatActivity() {
                 refreshDisplayedHighlights()
                 refreshMenu()
                 buildColorFilterChips()
-                binding.message.text = getString(R.string.no_user_highlights)
-                binding.message.visibility = if (highlights.isEmpty()) View.VISIBLE else View.GONE
             }
         }
     }
@@ -154,70 +162,48 @@ class UserHighlightsActivity : AppCompatActivity() {
             binding.colorFilterScroll.visibility = View.GONE
             return
         }
-        val chipGroup = binding.colorFilterChips
-        chipGroup.removeAllViews()
+        binding.colorFilterChips.removeAllViews()
 
-        val allChip = Chip(this).apply {
-            id = View.generateViewId()
-            text = getString(R.string.all)
-            isCheckable = true
-            isChecked = true
-            setOnClickListener {
-                selectedColor = null
-                refreshDisplayedHighlights()
-            }
-        }
-        chipGroup.addView(allChip)
-
-        val density = resources.displayMetrics.density
-        for (color in colors) {
-            val chip = Chip(this).apply {
-                id = View.generateViewId()
-                text = colorLabel(color)
-                isCheckable = true
-                chipIcon = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(color)
-                    setSize((18 * density).toInt(), (18 * density).toInt())
-                }
-                isChipIconVisible = true
-                setOnClickListener {
-                    selectedColor = color
-                    refreshDisplayedHighlights()
-                }
-            }
-            chipGroup.addView(chip)
-        }
+        addColorChip(getString(R.string.all), null)
+        colors.forEach { color -> addColorChip(colorLabel(color), color) }
         binding.colorFilterScroll.visibility = View.VISIBLE
     }
 
-    private fun colorLabel(color: Int): String {
-        val palette = HighlightPalette.fromColor(color)
-        return if (palette != null) {
-            getString(palette.nameRes)
-        } else {
-            String.format(Locale.US, "#%06X", color and 0xFFFFFF)
+    private fun addColorChip(label: String, color: Int?) {
+        val chip = ItemHighlightColorChipBinding.inflate(layoutInflater, binding.colorFilterChips, false).root
+        chip.id = View.generateViewId()
+        chip.text = label
+        chip.isChipIconVisible = color != null
+        color?.let { chip.chipIconTint = ColorStateList.valueOf(it) }
+        chip.setOnClickListener {
+            selectedColor = color
+            refreshDisplayedHighlights()
         }
+        binding.colorFilterChips.addView(chip)
+        if (color == null) binding.colorFilterChips.check(chip.id)
+    }
+
+    private fun colorLabel(color: Int): String {
+        return annotationColorLabel(color) { getString(it.nameRes) }
     }
 
     private fun refreshDisplayedHighlights(): Int {
-        var displayed = highlights
-        selectedColor?.let { color ->
-            displayed = displayed.filter { it.color == color }
-        }
-        if (query.isNotBlank()) {
-            displayed = displayed.filter {
-                it.quotedText.contains(query, true) || it.note.contains(query, true)
-            }
-        }
+        var displayed = filterAnnotations(highlights, query, selectedColor)
         if (sortByDate) {
-            displayed = displayed.sortedWith(
-                compareBy<SweptHighlight> { it.creationDate == null }
-                    .thenByDescending { it.creationDate ?: "" }
-            )
+            displayed = displayed.sortedWith(annotationComparator)
         }
         highlightAdapter.submitList(displayed)
+        showListState(displayed.isEmpty())
         return displayed.size
+    }
+
+    private fun showListState(nothingDisplayed: Boolean) {
+        when {
+            !nothingDisplayed -> listState.hide()
+            binding.scanProgressBar.visibility == View.VISIBLE -> listState.showLoading()
+            highlights.isEmpty() -> listState.showEmpty(R.drawable.ic_highlight, R.string.no_user_highlights)
+            else -> listState.showNoResults()
+        }
     }
 
     private fun refreshMenu() {
@@ -232,7 +218,7 @@ class UserHighlightsActivity : AppCompatActivity() {
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.annotation_list_menu, menu)
-        menu.tintIconsForChrome(this)
+        menu.showOptionalIcons(this)
         actionBarMenu = menu
         refreshMenu()
         return true
@@ -262,7 +248,9 @@ class UserHighlightsActivity : AppCompatActivity() {
                 item.isChecked = sortByDate
                 refreshDisplayedHighlights()
             }
-            R.id.export_list -> exportLauncher.launch(exportFileName())
+            R.id.export_list -> exportLauncher.launchPicker(exportFileName()) {
+                AppSnackbar.make(binding.root, R.string.toast_pick_file_error, Snackbar.LENGTH_LONG).show()
+            }
             else -> return super.onOptionsItemSelected(item)
         }
         return true
@@ -289,43 +277,25 @@ class UserHighlightsActivity : AppCompatActivity() {
     }
 
     private fun buildExportText(): String {
-        val builder = StringBuilder()
-        builder.appendLine(documentTitle())
-        documentMeta?.author?.takeIf { it.isNotBlank() }?.let {
-            builder.appendLine(getString(R.string.export_by_author, it))
-        }
-        builder.appendLine(
-            getString(
-                R.string.export_highlights_line,
-                highlights.size,
-                LocalDateTime.now().format(appDateTimeFormatter),
-            )
+        return buildAnnotationExport(
+            documentTitle(),
+            documentMeta?.author,
+            highlights,
+            highlightAdapter.tableOfContentsPathResolver::resolve,
+            AnnotationExportLabels(
+                author = { getString(R.string.export_by_author, it) },
+                summary = { getString(R.string.export_highlights_line, it, localizeDate(LocalDateTime.now().format(appDateTimeFormatter), resources.configuration)) },
+                page = { getString(R.string.bookmark_page_label, it) },
+                date = { date -> convertDateString(date)?.let { localizeDate(it, resources.configuration) } },
+                quote = getString(R.string.export_quote_label),
+                note = getString(R.string.note),
+                sectionStart = { getString(R.string.export_section_start, it) },
+                sectionEnd = { getString(R.string.export_section_end, it) },
+                color = ::colorLabel,
+            ),
+            sortByDate = sortByDate,
+            includeBlankNotes = false,
         )
-
-        val exported = if (sortByDate) {
-            highlights.sortedWith(
-                compareBy<SweptHighlight> { it.creationDate == null }
-                    .thenByDescending { it.creationDate ?: "" }
-            )
-        } else {
-            highlights
-        }
-        for (item in exported) {
-            builder.appendLine()
-            builder.appendLine(EXPORT_SEPARATOR)
-            val infoParts = mutableListOf(getString(R.string.bookmark_page_label, item.pageIndex + 1))
-            highlightAdapter.tableOfContentsPathResolver.resolve(item.pageIndex)?.let(infoParts::add)
-            convertDateString(item.creationDate)?.let(infoParts::add)
-            infoParts.add(colorLabel(item.color))
-            builder.appendLine(infoParts.joinToString(" | "))
-            if (item.quotedText.isNotBlank()) {
-                builder.appendLine("${getString(R.string.export_quote_label)}: “${item.quotedText.trim()}”")
-            }
-            if (item.note.isNotBlank()) {
-                builder.appendLine("${getString(R.string.note)}: ${item.note}")
-            }
-        }
-        return builder.toString()
     }
 
     private fun exportHighlights(destinationUri: Uri) {
@@ -347,6 +317,5 @@ class UserHighlightsActivity : AppCompatActivity() {
 
     companion object {
         private const val SCAN_BATCH_PAGES = 50
-        private const val EXPORT_SEPARATOR = "----------------------------------------"
     }
 }

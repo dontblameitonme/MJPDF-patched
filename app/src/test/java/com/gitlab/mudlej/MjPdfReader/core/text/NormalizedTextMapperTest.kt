@@ -18,9 +18,9 @@ class NormalizedTextMapperTest {
         "ratio ½ of it",
         "chapter Ⅸ begins",
         "ends here… and on",
-        "abc￾\r\ndef",
-        "abc￾\ndef",
-        "abc￾def",
+        "abc\uFFFE\r\ndef",
+        "abc\uFFFE\ndef",
+        "abc\uFFFEdef",
         "line one\r\nline two",
         "ﬁrst word",
         "trailing ﬁ",
@@ -31,9 +31,10 @@ class NormalizedTextMapperTest {
         var checked = 0
         for (raw in fixtures) {
             val normalized = normalize(raw)
+            val index = NormalizedTextMapper.Index(raw)
             for (start in normalized.indices) {
                 for (length in 1..normalized.length - start) {
-                    val range = NormalizedTextMapper.toRawRange(raw, start, length)
+                    val range = index.toRawRange(start, length)
                     val target = normalized.substring(start, start + length)
                     val message = "raw=${escape(raw)} start=$start length=$length target=${escape(target)}"
 
@@ -71,6 +72,11 @@ class NormalizedTextMapperTest {
     }
 
     @Test
+    fun aMatchRunningPastTheEndStopsAtTheEndOfTheText() {
+        assertEquals(3 until 5, NormalizedTextMapper.toRawRange("short", 3, 9))
+    }
+
+    @Test
     fun nullMeansOnlyThatTheStartIsPastTheEnd() {
         val raw = "short"
 
@@ -83,11 +89,11 @@ class NormalizedTextMapperTest {
 
     private fun normalize(raw: String): String {
         return Normalizer.normalize(PdfiumCore.mapPresentationFormMarks(raw), Normalizer.Form.NFKC)
-            .replace("￾\r\n", "")
-            .replace("￾\n", "")
-            .replace("￾\r", "")
-            .replace("￾", "")
-            .replace("​", "")
+            .replace("\uFFFE\r\n", "")
+            .replace("\uFFFE\n", "")
+            .replace("\uFFFE\r", "")
+            .replace("\uFFFE", "")
+            .replace("\u200B", "")
             .replace("\r\n", "\n")
             .replace('\r', '\n')
     }

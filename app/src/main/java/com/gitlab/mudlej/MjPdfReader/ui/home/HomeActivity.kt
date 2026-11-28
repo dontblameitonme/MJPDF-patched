@@ -7,11 +7,14 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updateLayoutParams
+import androidx.core.view.updatePadding
 import androidx.core.widget.doOnTextChanged
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.PreferenceManager
@@ -20,6 +23,9 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.viewpager2.widget.ViewPager2
 import com.gitlab.mudlej.MjPdfReader.BuildConfig
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.ui.destructiveDialogBuilder
+import com.gitlab.mudlej.MjPdfReader.core.ui.toast
+import com.gitlab.mudlej.MjPdfReader.core.ui.launchPicker
 import com.gitlab.mudlej.MjPdfReader.pdf.PDF
 import com.gitlab.mudlej.MjPdfReader.data.Preferences
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityHomeBinding
@@ -32,17 +38,23 @@ import com.gitlab.mudlej.MjPdfReader.data.PdfRepository
 import com.gitlab.mudlej.MjPdfReader.data.annotation.AnnotationJournal
 import com.gitlab.mudlej.MjPdfReader.data.signature.SignatureStore
 import com.gitlab.mudlej.MjPdfReader.core.PermissionManager
+import com.gitlab.mudlej.MjPdfReader.ui.homescreen.HomeScreenPin
+import com.gitlab.mudlej.MjPdfReader.ui.homescreen.HomeScreenPinner
+import com.gitlab.mudlej.MjPdfReader.core.debug.DebugRootDescription
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
-import com.gitlab.mudlej.MjPdfReader.core.ui.ColorUtil
+import com.gitlab.mudlej.MjPdfReader.core.ui.WindowChrome
 import com.gitlab.mudlej.MjPdfReader.data.AppDatabase
 import com.gitlab.mudlej.MjPdfReader.ui.about.WhatsNewActivity
+import com.gitlab.mudlej.MjPdfReader.ui.about.WhatsNewRelease
 import com.gitlab.mudlej.MjPdfReader.ui.reader.MainActivity
+import com.gitlab.mudlej.MjPdfReader.ui.reader.load.DocumentRelocator
 import com.gitlab.mudlej.MjPdfReader.ui.intro.MainIntroActivity
 import com.gitlab.mudlej.MjPdfReader.ui.settings.SettingsActivity
 import com.gitlab.mudlej.MjPdfReader.ui.settings.SettingsPage
 import com.gitlab.mudlej.MjPdfReader.core.io.DocumentRemover
 import com.gitlab.mudlej.MjPdfReader.core.io.PersistedGrantKeeper
-import com.gitlab.mudlej.MjPdfReader.core.text.StringUtil.formatEnumToTitle
+import com.gitlab.mudlej.MjPdfReader.ui.home.scan.ScanPhase
+import com.gitlab.mudlej.MjPdfReader.ui.home.scan.ScanRefreshReason
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.search.SearchView
@@ -51,10 +63,10 @@ import com.google.android.material.tabs.TabLayoutMediator
 import java.io.File
 import java.time.LocalDateTime
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class HomeActivity : AppCompatActivity(), HomeItemFunctions {
@@ -65,11 +77,13 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
     private lateinit var historyPolicy: HistoryPolicy
     private lateinit var historyCleaner: HistoryCleaner
     private lateinit var permissionManager: PermissionManager
+    private lateinit var homeScreenPinner: HomeScreenPinner
     private lateinit var coverCache: CoverCache
     private lateinit var libraryController: HomeLibraryController
     private lateinit var libraryScanner: LibraryScanner
     private lateinit var selectionController: HomeSelectionController
     private lateinit var relocateController: RelocateController
+    private lateinit var copyCleanupController: CopyCleanupController
     private lateinit var menuDialog: HomeMenuDialog
     private lateinit var scanSetupDialog: ScanSetupDialog
     private lateinit var recordOptionsDialog: RecordOptionsDialog
@@ -77,13 +91,16 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
     private lateinit var recentTab: RecentTabController
     private lateinit var libraryTab: LibraryTabController
     private lateinit var foldersTab: FoldersTabController
+    private lateinit var rendering: HomeRendering
+    private val refreshJobs = mutableSetOf<Job>()
 
     private val homeViewModel: HomeViewModel by viewModels()
 
-    private var allItems: List<HomeItem> = emptyList()
-    private var allRecordItems: List<HomeItem> = emptyList()
-    private var relinkRunning = false
-    private val renderMutex = Mutex()
+    internal val renderingForTest: HomeRendering
+        get() = rendering
+
+    internal val recentTabForTest: RecentTabController
+        get() = recentTab
 
     private val homeBackCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -97,13 +114,19 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
     private val scanLocationsPicker =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == RESULT_OK) {
-                libraryScanner.refresh(force = true)
-                refresh()
+                val data = result.data ?: return@registerForActivityResult
+                val mode = data.getStringExtra(ScanLocationsActivity.EXTRA_PREVIOUS_MODE)
+                    ?.let(ScanMode::valueOf) ?: return@registerForActivityResult
+                val locations = data.getStringArrayListExtra(ScanLocationsActivity.EXTRA_PREVIOUS_LOCATIONS)
+                    ?.toSet() ?: return@registerForActivityResult
+                libraryScanner.onScopeChanged(ScanScope.displayRoots(mode, locations))
+                rendering.invalidateAvailability()
             }
         }
 
     private val introLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            homeViewModel.introInProgress = false
             showWhatsNewOnFirstRun()
         }
 
@@ -134,35 +157,55 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
         }
         binding = ActivityHomeBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        DebugRootDescription.attachLayoutDirection(binding.root)
         setupWindowChrome()
-        createCoreServices()
+        val initialAccess = createCoreServices()
         createControllers()
         setupPager()
         setupSearch()
+        rendering = HomeRendering(
+            activity = this,
+            binding = binding,
+            libraryController = libraryController,
+            libraryScanner = libraryScanner,
+            permissionManager = permissionManager,
+            historyPolicy = historyPolicy,
+            copyCleanupController = copyCleanupController,
+            recentTab = recentTab,
+            libraryTab = libraryTab,
+            foldersTab = foldersTab,
+            searchResultsAdapter = searchResultsAdapter,
+            initialAccess = initialAccess,
+        )
         setupMenuAndNavigation()
         setupOpenFab()
-        observeLibraryIndex()
+        rendering.observeLibraryIndex()
         maybeShowWhatsNew(launchIntro)
         handleRelocateIntent(intent)
     }
 
     private fun launchIntroOnFirstInstall(): Boolean {
-        val launchIntro = pref.getFirstInstall()
-        if (launchIntro) {
-            pref.setFirstInstall(false)
-            pref.setShowFeaturesDialog(true)
-            pref.setLastSeenVersionCode(BuildConfig.VERSION_CODE)
+        val plan = LaunchPlan.decide(
+            firstInstall = pref.getFirstInstall(),
+            homeDisabled = false,
+            showFeaturesDialog = false,
+            lastSeenVersionCode = BuildConfig.VERSION_CODE,
+            currentVersionCode = BuildConfig.VERSION_CODE,
+        )
+        if (plan.launchIntro) {
+            homeViewModel.introInProgress = true
+            applyLaunchWrites(plan.writes)
             introLauncher.launch(Intent(this, MainIntroActivity::class.java))
         }
-        return launchIntro
+        return homeViewModel.introInProgress
     }
 
     private fun redirectToReaderIfHomeDisabled(): Boolean {
         if (pref.getHomeDisabled()) {
-            val whatsNewDue = consumeWhatsNewDue()
+            val release = consumeWhatsNewDue()
             startActivity(Intent(this, MainActivity::class.java))
-            if (whatsNewDue) {
-                startActivity(Intent(this, WhatsNewActivity::class.java))
+            if (release != null) {
+                startActivity(WhatsNewActivity.createIntent(this, release))
             }
             overridePendingTransition(0, 0)
             finish()
@@ -171,94 +214,141 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
         return false
     }
 
-    private fun consumeWhatsNewDue(): Boolean {
-        if (pref.getLastSeenVersionCode() >= BuildConfig.VERSION_CODE) {
-            return false
+    private fun consumeWhatsNewDue(): WhatsNewRelease? {
+        val plan = LaunchPlan.decide(
+            firstInstall = false,
+            homeDisabled = true,
+            showFeaturesDialog = false,
+            lastSeenVersionCode = pref.getLastSeenVersionCode(),
+            currentVersionCode = BuildConfig.VERSION_CODE,
+        )
+        applyLaunchWrites(plan.writes)
+        return plan.release
+    }
+
+    private fun applyLaunchWrites(writes: List<LaunchPlan.PreferenceWrite>) {
+        writes.forEach { write ->
+            when (write) {
+                is LaunchPlan.PreferenceWrite.FirstInstall -> pref.setFirstInstall(write.value)
+                is LaunchPlan.PreferenceWrite.ShowFeaturesDialog -> pref.setShowFeaturesDialog(write.value)
+                is LaunchPlan.PreferenceWrite.LastSeenVersionCode -> pref.setLastSeenVersionCode(write.value)
+            }
         }
-        pref.setLastSeenVersionCode(BuildConfig.VERSION_CODE)
-        return true
     }
 
     private fun setupWindowChrome() {
-        ColorUtil.applySystemBarIconColors(this, window)
+        WindowChrome.matchSystemBarIcons(this, window)
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
-            val bottomInset = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-            if (view.paddingBottom != bottomInset) {
-                view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bottomInset)
-            }
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.updatePadding(left = bars.left, right = bars.right, bottom = bars.bottom)
+            val topInset = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
+            binding.appBarLayout.updatePadding(top = topInset)
+            binding.homeStatusBarScrim.updateLayoutParams { height = topInset }
             insets
         }
     }
 
-    private fun createCoreServices() {
+    private fun createCoreServices(): Boolean {
         pdfRepository = PdfRepository(AppDatabase.getInstance(applicationContext))
         coverCache = CoverCache.getInstance(applicationContext)
         historyPolicy = HistoryPolicy(pref)
         historyCleaner = HistoryCleaner(
-            pdfRepository,
-            AnnotationJournal(applicationContext),
-            SignatureStore(applicationContext),
-            coverCache,
+            context = applicationContext,
+            pdfRepository = pdfRepository,
+            annotationJournal = AnnotationJournal(applicationContext),
+            signatureStore = SignatureStore(applicationContext),
+            coverCache = coverCache,
         )
-        permissionManager = PermissionManager(this) { onStorageAccessChanged() }
-        libraryController = HomeLibraryController(pdfRepository, pref)
+        permissionManager = PermissionManager(this) { rendering.onStorageAccessChanged(it) }
+        homeScreenPinner = HomeScreenPinner(this, permissionManager, lifecycleScope, binding.root)
+        val initialAccess = permissionManager.hasFullAccess()
+        libraryController = HomeLibraryController(pdfRepository, pref, historyPolicy)
         libraryScanner = LibraryScanner.getInstance(applicationContext)
         scanSetupDialog = ScanSetupDialog(
-            this,
-            pref,
+            activity = this,
+            pref = pref,
             onWholeDeviceChosen = {
-                pref.setScanMode(ScanMode.WHOLE_DEVICE)
-                libraryScanner.refresh(force = true)
-                refresh()
+                val previousMode = pref.getScanMode()
+                val locations = pref.getScanLocations()
+                if (previousMode != ScanMode.WHOLE_DEVICE) {
+                    val previousRoots = ScanScope.displayRoots(previousMode, locations)
+                    pref.setScanScope(ScanMode.WHOLE_DEVICE, ScanScope.normalize(locations).toSet())
+                    libraryScanner.onScopeChanged(previousRoots)
+                    rendering.invalidateAvailability()
+                }
             },
             onPickLocationsChosen = {
-                scanLocationsPicker.launch(Intent(this, ScanLocationsActivity::class.java))
+                scanLocationsPicker.launch(
+                    Intent(this, ScanLocationsActivity::class.java)
+                        .putExtra(ScanLocationsActivity.EXTRA_PREVIOUS_MODE, pref.getScanMode().name)
+                        .putStringArrayListExtra(
+                            ScanLocationsActivity.EXTRA_PREVIOUS_LOCATIONS,
+                            ArrayList(ScanScope.normalize(pref.getScanLocations())),
+                        )
+                )
             },
         )
+        return initialAccess
     }
 
     private fun createControllers() {
+        copyCleanupController = CopyCleanupController(
+            activity = this,
+            pdfRepository = pdfRepository,
+            libraryScanner = libraryScanner,
+            memory = CopyCleanupMemory(PreferenceManager.getDefaultSharedPreferences(this)),
+            scope = lifecycleScope,
+            onChanged = { rendering.invalidateAvailability() },
+        )
         recordOptionsDialog = RecordOptionsDialog(
-            this,
-            pdfRepository,
-            coverCache,
-            libraryScanner,
-            historyPolicy,
-            historyCleaner,
-            lifecycleScope,
+            activity = this,
+            pdfRepository = pdfRepository,
+            coverCache = coverCache,
+            libraryScanner = libraryScanner,
+            historyPolicy = historyPolicy,
+            historyCleaner = historyCleaner,
+            permissionManager = permissionManager,
+            scope = lifecycleScope,
             onOpenIncognito = { item ->
-                openInReader(item.uri, item.hash.takeUnless { item.isScanOnly }, incognito = true)
+                openInReader(
+                    uri = item.uri,
+                    hash = item.hash.takeUnless { item.isScanOnly },
+                    incognito = true,
+                )
             },
-            onChanged = ::refresh,
+            onAddToHomeScreen = { item -> homeScreenPinner.pin(HomeScreenPin(item.uri, item.coverKey, item.title)) },
+            onChanged = { rendering.refresh() },
         )
         recentTab = RecentTabController(
-            coverCache,
-            lifecycleScope,
-            this,
-            pref,
-            libraryController,
-            hasFullAccess = { permissionManager.hasFullAccess() },
+            coverCache = coverCache,
+            scope = lifecycleScope,
+            functions = this,
+            pref = pref,
+            libraryController = libraryController,
             onGrantAccessClicked = { permissionManager.requestFullAccess() },
-            selection = { selectionController.selectedHashes },
+            selection = { selectionController.selectedKeys },
         )
         libraryTab = LibraryTabController(
-            this,
-            pref,
-            coverCache,
-            lifecycleScope,
-            this,
-            selection = { selectionController.selectedHashes },
+            context = this,
+            pref = pref,
+            coverCache = coverCache,
+            scope = lifecycleScope,
+            functions = this,
+            selection = { selectionController.selectedKeys },
             libraryController = libraryController,
-            libraryScanner = libraryScanner,
             hasFullAccess = { permissionManager.hasFullAccess() },
             onGrantAccessClicked = { permissionManager.requestFullAccess() },
             showScanSetup = ::shouldShowScanSetup,
             onScanSetupClicked = { scanSetupDialog.show() },
-            onFilterChanged = ::refresh,
+            onFilterChanged = { rendering.refresh() },
+            onActiveFilterClicked = { menuDialog.show() },
+            onPresentationInvalidated = { rendering.refresh() },
         )
         selectionController = HomeSelectionController(
-            this,
-            binding,
+            activity = this,
+            binding = binding,
             currentItems = ::selectableItems,
             currentContext = ::selectionContext,
             onSelectionChanged = ::notifySelectionChanged,
@@ -269,42 +359,49 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
         )
 
         foldersTab = FoldersTabController(
-            this,
-            pref,
-            coverCache,
-            lifecycleScope,
-            this,
+            context = this,
+            pref = pref,
+            coverCache = coverCache,
+            scope = lifecycleScope,
+            functions = this,
             onGrantAccessClicked = { permissionManager.requestFullAccess() },
             hasFullAccess = { permissionManager.hasFullAccess() },
             libraryController = libraryController,
-            onNavigationChanged = ::updateBackState,
-            selection = { selectionController.selectedHashes },
+            onNavigationChanged = {
+                updateBackState()
+                rendering.republishDebugState()
+            },
+            selection = { selectionController.selectedKeys },
         )
         relocateController = RelocateController(
-            this,
-            pdfRepository,
-            libraryScanner,
-            homeViewModel,
-            lifecycleScope,
+            activity = this,
+            pdfRepository = pdfRepository,
+            libraryScanner = libraryScanner,
+            relocator = DocumentRelocator(this, pdfRepository, historyPolicy),
+            vm = homeViewModel,
+            scope = lifecycleScope,
             onOpen = ::openInReader,
-            onHealed = ::refresh,
+            onHealed = { rendering.refresh() },
         )
     }
 
     private fun setupMenuAndNavigation() {
         menuDialog = HomeMenuDialog(
-            this,
-            pref,
+            activity = this,
+            pref = pref,
             currentTab = { currentTab() },
             onViewModeChanged = { libraryTab.applyViewMode() },
             onGridSizeChanged = { libraryTab.applyGridSize() },
-            onSortChanged = ::refresh,
+            onSortChanged = { rendering.refresh() },
+            onLibraryFilterChanged = { rendering.refresh() },
             onFolderModeChanged = { foldersTab.onModeChanged() },
-            onShowStats = {
-                showLibraryStatsDialog(this, allItems, libraryScanner.libraryEntries())
-            },
+            onShowStats = { rendering.showStats() },
             hasFullAccess = { permissionManager.hasFullAccess() },
             onScanLocations = { scanSetupDialog.show() },
+            onFullRescan = {
+                rendering.invalidateAvailability()
+                libraryScanner.refresh(ScanRefreshReason.FULL_RESCAN)
+            },
         )
         onBackPressedDispatcher.addCallback(this, homeBackCallback)
         binding.searchBar.inflateMenu(R.menu.home_search_bar)
@@ -319,41 +416,46 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
     }
 
     private fun setupOpenFab() {
-        binding.openPdfFab.setOnClickListener { pdfPicker.launch(arrayOf(PDF.FILE_TYPE)) }
+        binding.openPdfFab.setOnClickListener { launchPdfPicker(pdfPicker) }
         binding.openPdfFab.setOnLongClickListener {
-            Toast.makeText(this, R.string.open_in_incognito_hint, Toast.LENGTH_SHORT).show()
-            pdfPickerIncognito.launch(arrayOf(PDF.FILE_TYPE))
+            if (launchPdfPicker(pdfPickerIncognito)) {
+                toast(this, R.string.open_in_incognito_hint, Toast.LENGTH_SHORT)
+            }
             true
         }
     }
 
-    private fun observeLibraryIndex() {
-        lifecycleScope.launch {
-            libraryScanner.index.collect { refresh() }
+    private fun launchPdfPicker(picker: ActivityResultLauncher<Array<String>>): Boolean {
+        return picker.launchPicker(arrayOf(PDF.FILE_TYPE)) {
+            AppSnackbar.make(binding.root, R.string.toast_pick_file_error, Snackbar.LENGTH_LONG).show()
         }
     }
 
     private fun maybeShowWhatsNew(launchIntro: Boolean) {
         if (!launchIntro) {
-            if (consumeWhatsNewDue()) {
-                pref.setShowFeaturesDialog(true)
-            }
-            showWhatsNewOnFirstRun()
+            showWhatsNewOnFirstRun(consumeWhatsNewDue())
         }
     }
 
     private fun setupPager() {
-        binding.homePager.adapter = HomeTabsAdapter { tab, recyclerView, swipeRefresh ->
+        binding.homePager.adapter = HomeTabsAdapter { tab, page ->
             when (tab) {
-                HomeTab.RECENT -> recentTab.attach(recyclerView)
-                HomeTab.LIBRARY -> libraryTab.attach(recyclerView)
-                HomeTab.FOLDERS -> foldersTab.attach(recyclerView)
+                HomeTab.RECENT -> recentTab.attach(page.recyclerView)
+                HomeTab.LIBRARY -> libraryTab.attach(page.recyclerView)
+                HomeTab.FOLDERS -> foldersTab.attach(page.recyclerView)
             }
-            setupPullToRefresh(swipeRefresh)
+            setupPullToRefresh(page.swipeRefresh)
         }
         binding.homePager.offscreenPageLimit = HomeTab.entries.size - 1
 
         TabLayoutMediator(binding.homeTabs, binding.homePager) { tab, position ->
+            tab.setIcon(
+                when (HomeTab.entries[position]) {
+                    HomeTab.RECENT -> R.drawable.ic_history
+                    HomeTab.LIBRARY -> R.drawable.ic_book_bookmark
+                    HomeTab.FOLDERS -> R.drawable.ic_folder
+                }
+            )
             tab.setText(
                 when (HomeTab.entries[position]) {
                     HomeTab.RECENT -> R.string.home_tab_recent
@@ -362,6 +464,14 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
                 }
             )
         }.attach()
+        binding.homeTabs.addOnTabSelectedListener(object : com.google.android.material.tabs.TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: com.google.android.material.tabs.TabLayout.Tab) {
+                binding.homeHeadline.text = tab.text
+            }
+            override fun onTabUnselected(tab: com.google.android.material.tabs.TabLayout.Tab) = Unit
+            override fun onTabReselected(tab: com.google.android.material.tabs.TabLayout.Tab) = Unit
+        })
+        binding.homeHeadline.text = binding.homeTabs.getTabAt(binding.homeTabs.selectedTabPosition)?.text
 
         binding.homePager.setCurrentItem(pref.getHomeTab().ordinal, false)
         binding.homePager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -369,6 +479,7 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
                 pref.setHomeTab(HomeTab.entries[position])
                 selectionController.finish()
                 updateBackState()
+                rendering.republishDebugState()
             }
         })
     }
@@ -383,25 +494,35 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
 
     private fun currentTab(): HomeTab = HomeTab.entries[binding.homePager.currentItem]
 
-    private fun showWhatsNewOnFirstRun() {
-        if (pref.getShowFeaturesDialog()) {
-            lifecycleScope.launch {
-                delay(500)
-                if (!isFinishing) {
-                    startActivity(Intent(this@HomeActivity, WhatsNewActivity::class.java))
-                }
+    private fun showWhatsNewOnFirstRun(release: WhatsNewRelease? = null) {
+        val plan = LaunchPlan.decide(
+            firstInstall = false,
+            homeDisabled = false,
+            showFeaturesDialog = release != null || pref.getShowFeaturesDialog(),
+            lastSeenVersionCode = BuildConfig.VERSION_CODE,
+            currentVersionCode = BuildConfig.VERSION_CODE,
+        )
+        val requestedRelease = release ?: plan.release ?: return
+        applyLaunchWrites(plan.writes)
+        lifecycleScope.launch {
+            delay(500)
+            if (!isFinishing) {
+                startActivity(WhatsNewActivity.createIntent(this@HomeActivity, requestedRelease))
             }
-            pref.setShowFeaturesDialog(false)
         }
     }
 
     override fun onStart() {
         super.onStart()
-        libraryScanner.startObserving()
+        libraryScanner.startObserving(this)
+        libraryTab.onHostStarted()
     }
 
     override fun onStop() {
-        libraryScanner.stopObserving()
+        refreshJobs.toList().forEach { it.cancel() }
+        rendering.onStop()
+        libraryTab.onHostStopped()
+        libraryScanner.stopObserving(this)
         super.onStop()
     }
 
@@ -418,14 +539,7 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
 
     override fun onResume() {
         super.onResume()
-        permissionManager.recheck()
-        libraryTab.applyProgressStyle()
-        libraryTab.applyTitleStyle()
-        recentTab.applyTitleStyle()
-        foldersTab.applyTitleStyle()
-        searchResultsAdapter.applyTitleStyle()
-        libraryScanner.refresh()
-        refresh()
+        rendering.onResume()
         showBackupNoticesIfNeeded()
     }
 
@@ -464,8 +578,13 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
     private fun setupSearch() {
         binding.searchView.setupWithSearchBar(binding.searchBar)
 
-        searchResultsAdapter =
-            LibraryAdapter(coverCache, lifecycleScope, this, pref) { selectionController.selectedHashes }
+        searchResultsAdapter = LibraryAdapter(
+            coverCache = coverCache,
+            scope = lifecycleScope,
+            functions = this,
+            pref = pref,
+            selection = { selectionController.selectedKeys },
+        )
         searchResultsAdapter.viewMode = HomeViewMode.LIST
         binding.searchResultsRecyclerView.layoutManager = LinearLayoutManager(this)
         binding.searchResultsRecyclerView.adapter = searchResultsAdapter
@@ -474,89 +593,18 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
             if (newState == SearchView.TransitionState.HIDING) {
                 selectionController.finish()
             }
+            rendering.republishDebugState()
         }
 
         binding.searchView.editText.doOnTextChanged { _, _, _, _ ->
-            submitSearchResults()
+            rendering.submitSearchResults()
         }
-    }
-
-    private fun submitSearchResults() {
-        val query = binding.searchView.editText.text?.toString().orEmpty()
-        searchResultsAdapter.submitList(
-            libraryController.searchAll(allItems, libraryScanner.libraryEntries(), query)
-        )
     }
 
     private fun shouldShowScanSetup(): Boolean {
         return permissionManager.hasFullAccess()
             && pref.getScanMode() == ScanMode.NOT_CONFIGURED
             && libraryScanner.index.value.loaded
-    }
-
-    private fun onStorageAccessChanged() {
-        recentTab.onCoversChanged()
-        libraryTab.onCoversChanged()
-        foldersTab.onCoversChanged()
-        searchResultsAdapter.notifyDataSetChanged()
-        libraryScanner.refresh(force = true)
-        refresh()
-    }
-
-    private fun refresh() {
-        lifecycleScope.launch { renderTabs() }
-    }
-
-    private suspend fun renderTabs() {
-        renderMutex.withLock {
-            val probe = AvailabilityProbe(applicationContext, permissionManager.hasFullAccess())
-            allRecordItems = libraryController.loadLibrary(probe, getString(R.string.home_title_annotated))
-            allItems = allRecordItems.filter { it.availability != Availability.MISSING }
-            val scanIndex = libraryScanner.index.value
-            recentTab.render(allItems)
-            libraryTab.render(allItems)
-            foldersTab.render(allItems, scanIndex.entries, scanIndex.scanning)
-            if (binding.searchView.isShowing) {
-                submitSearchResults()
-            }
-            maybeRelinkRecords()
-        }
-    }
-
-    private fun maybeRelinkRecords() {
-        val scanIndex = libraryScanner.index.value
-        if (relinkRunning || !permissionManager.hasFullAccess() || !scanIndex.loaded || scanIndex.scanning) {
-            return
-        }
-        if (!historyPolicy.canRecord()) {
-            return
-        }
-        val unavailableHashes = allRecordItems
-            .filter { !it.available && !it.isScanOnly }
-            .map { it.hash }
-        if (unavailableHashes.isEmpty()) {
-            return
-        }
-        relinkRunning = true
-        lifecycleScope.launch {
-            try {
-                var healed = false
-                for (hash in unavailableHashes) {
-                    val record = pdfRepository.findRecord(hash) ?: continue
-                    val healedPath = libraryScanner.findPathByHash(hash) ?: continue
-                    val file = File(healedPath)
-                    pdfRepository.updateRecordIdentity(
-                        hash, Uri.fromFile(file), file.nameWithoutExtension, record.lastOpened
-                    )
-                    healed = true
-                }
-                if (healed) {
-                    refresh()
-                }
-            } finally {
-                relinkRunning = false
-            }
-        }
     }
 
     private fun setupPullToRefresh(swipeRefresh: SwipeRefreshLayout) {
@@ -567,11 +615,27 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
             MaterialColors.getColor(swipeRefresh, com.google.android.material.R.attr.colorSurface, 0)
         )
         swipeRefresh.setOnRefreshListener {
-            libraryScanner.refresh(force = true)
-            lifecycleScope.launch {
-                renderTabs()
-                swipeRefresh.isRefreshing = false
+            val baseline = libraryScanner.index.value
+            rendering.invalidateAvailability()
+            libraryScanner.refresh(ScanRefreshReason.MANUAL)
+            val job = lifecycleScope.launch {
+                try {
+                    libraryScanner.index.first { index ->
+                        !index.active && (
+                            index.generation > baseline.generation ||
+                                !permissionManager.hasFullAccess() ||
+                                pref.getScanMode() == ScanMode.NOT_CONFIGURED ||
+                                index.revision > baseline.revision && (
+                                    index.phase == ScanPhase.PAUSED || index.phase == ScanPhase.INCOMPLETE
+                                    )
+                            )
+                    }
+                } finally {
+                    swipeRefresh.isRefreshing = false
+                }
             }
+            refreshJobs.add(job)
+            job.invokeOnCompletion { refreshJobs.remove(job) }
         }
     }
 
@@ -596,27 +660,22 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
         if (binding.searchView.isShowing) {
             binding.searchView.hide()
         }
-        if (!item.available) {
-            if (item.availability == Availability.LOCKED) {
-                permissionManager.requestFullAccess()
-            } else {
-                relocateController.handleMissingFile(item.hash)
+        when (item.availability) {
+            Availability.AVAILABLE -> {
+                val unreadableRecordFile = !item.isScanOnly &&
+                    item.uri.scheme == "file" &&
+                    item.uri.path?.let { File(it).canRead() } != true
+                if (unreadableRecordFile) {
+                    relocateController.handleMissingFile(item.hash)
+                } else {
+                    openInReader(item.uri, item.hash.takeUnless { item.isScanOnly })
+                }
             }
-            return
+            Availability.ACCESS_UNKNOWN ->
+                permissionManager.requestFullAccess()
+            Availability.MISSING ->
+                relocateController.handleMissingFile(item.hash)
         }
-        if (isMissingFile(item)) {
-            relocateController.handleMissingFile(item.hash)
-            return
-        }
-        openInReader(item.uri, item.hash.takeUnless { item.isScanOnly })
-    }
-
-    private fun isMissingFile(item: HomeItem): Boolean {
-        if (item.isScanOnly || item.uri.scheme != "file") {
-            return false
-        }
-        val path = item.uri.path ?: return false
-        return !File(path).canRead()
     }
 
     override fun onItemLongClicked(item: HomeItem): Boolean {
@@ -659,7 +718,7 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
 
     private fun statusBatch(items: List<HomeItem>) {
         val labels = ReadingStatus.entries
-            .map { it.name.formatEnumToTitle() }
+            .map { getString(it.labelRes) }
             .toTypedArray()
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.home_set_status)
@@ -667,11 +726,11 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
                 lifecycleScope.launch {
                     val hashes = items.mapNotNull { recordOptionsDialog.ensureRecordHash(it) }
                     if (hashes.size < items.size && !historyPolicy.canRecord()) {
-                        Toast.makeText(this@HomeActivity, R.string.history_action_blocked, Toast.LENGTH_SHORT).show()
+                        toast(this@HomeActivity, R.string.history_action_blocked, Toast.LENGTH_SHORT)
                     }
                     pdfRepository.setReadingBatch(hashes, ReadingStatus.entries[index])
                     selectionController.finish()
-                    refresh()
+                    rendering.refresh()
                 }
             }
             .show()
@@ -684,7 +743,7 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
                 pdfRepository.setLastOpened(it.hash, unset)
             }
             selectionController.finish()
-            refresh()
+            rendering.refresh()
         }
     }
 
@@ -692,16 +751,16 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
         lifecycleScope.launch {
             val hashes = items.mapNotNull { recordOptionsDialog.ensureRecordHash(it) }
             if (hashes.size < items.size && !historyPolicy.canRecord()) {
-                Toast.makeText(this@HomeActivity, R.string.history_action_blocked, Toast.LENGTH_SHORT).show()
+                toast(this@HomeActivity, R.string.history_action_blocked, Toast.LENGTH_SHORT)
             }
             hashes.forEach { pdfRepository.setHidden(it, true) }
             selectionController.finish()
-            refresh()
+            rendering.refresh()
         }
     }
 
     private fun deleteBatch(items: List<HomeItem>) {
-        MaterialAlertDialogBuilder(this)
+        destructiveDialogBuilder(this)
             .setTitle(R.string.delete_dialog_title)
             .setMessage(
                 resources.getQuantityString(
@@ -720,10 +779,10 @@ class HomeActivity : AppCompatActivity(), HomeItemFunctions {
                         removal.path?.let { libraryScanner.onFileRemoved(it) }
                     }
                     if (deleted.size < items.size) {
-                        Toast.makeText(this@HomeActivity, R.string.home_delete_failed, Toast.LENGTH_SHORT).show()
+                        toast(this@HomeActivity, R.string.home_delete_failed, Toast.LENGTH_SHORT)
                     }
                     selectionController.finish()
-                    refresh()
+                    rendering.refresh()
                 }
             }
             .setNegativeButton(R.string.cancel, null)

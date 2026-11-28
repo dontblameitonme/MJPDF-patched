@@ -4,45 +4,71 @@ package com.gitlab.mudlej.MjPdfReader.ui.settings
 
 import android.content.Context
 import android.content.DialogInterface
-import android.graphics.drawable.GradientDrawable
-import android.view.View
+import android.view.LayoutInflater
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
-import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
 import androidx.recyclerview.widget.RecyclerView
 import com.gitlab.mudlej.MjPdfReader.R
-import com.gitlab.mudlej.MjPdfReader.ui.reader.annotation.HighlightPalette
+import com.gitlab.mudlej.MjPdfReader.core.ui.toast
 import com.gitlab.mudlej.MjPdfReader.data.Preferences
-import com.google.android.material.checkbox.MaterialCheckBox
-import com.google.android.material.color.MaterialColors
+import com.gitlab.mudlej.MjPdfReader.databinding.SettingsDialogChoiceListBinding
+import com.gitlab.mudlej.MjPdfReader.databinding.SettingsHighlightColorAddRowBinding
+import com.gitlab.mudlej.MjPdfReader.databinding.SettingsHighlightColorRowBinding
+import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+
+internal val customHighlightSwatches = listOf(
+    0xFFFF0000.toInt(),
+    0xFFFF8000.toInt(),
+    0xFFFFFF00.toInt(),
+    0xFF00FF00.toInt(),
+    0xFF00FFFF.toInt(),
+    0xFFFF00FF.toInt(),
+    0xFFFF8A80.toInt(),
+    0xFFFFD180.toInt(),
+    0xFFFFFF8D.toInt(),
+    0xFFB9F6CA.toInt(),
+    0xFF84FFFF.toInt(),
+    0xFFEA80FC.toInt(),
+)
 
 fun showHighlightColorsPreferenceDialog(
     context: Context,
     preferences: Preferences,
     onSaved: () -> Unit,
 ) {
-    val selected = preferences.getHighlightColors()
-        .mapNotNull(HighlightPalette::fromColor)
-        .toSet()
-    val rows = HighlightPalette.selectable
-        .map { HighlightColorRow(it, enabled = it in selected) }
-        .toMutableList()
+    val selection = HighlightColorSelection(preferences.getHighlightColors(), preferences.getCustomHighlightColors())
     var onSelectionChanged: () -> Unit = {}
-    val adapter = HighlightColorAdapter(rows) { onSelectionChanged() }
-    val recyclerView = RecyclerView(context).apply {
-        layoutManager = LinearLayoutManager(context)
-        this.adapter = adapter
-        overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-    }
+    val recyclerView = SettingsDialogChoiceListBinding.inflate(LayoutInflater.from(context)).root
+    lateinit var adapter: HighlightColorAdapter
+    adapter = HighlightColorAdapter(
+        selection = selection,
+        onSelectionChanged = { onSelectionChanged() },
+        onAddCustom = {
+            showCustomHighlightColorDialog(context, selection::contains) { color ->
+                val result = selection.addCustom(color)
+                adapter.notifyItemInserted(selection.rows.lastIndex)
+                recyclerView.scrollToPosition(selection.rows.size)
+                if (result == CustomColorAddResult.ADDED_UNSELECTED) {
+                    toast(context, context.getString(R.string.highlight_custom_color_added_unselected), Toast.LENGTH_SHORT)
+                }
+                onSelectionChanged()
+            }
+        },
+    )
+    recyclerView.adapter = adapter
 
     val dialog = MaterialAlertDialogBuilder(context)
         .setTitle(R.string.highlight_colors)
         .setView(recyclerView)
         .setPositiveButton(R.string.apply) { _, _ ->
-            preferences.setHighlightColors(rows.filter { it.enabled }.map { it.color })
+            preferences.setHighlightColors(selection.appliedColors, selection.customColors)
             onSaved()
         }
         .setNegativeButton(R.string.cancel, null)
@@ -52,12 +78,12 @@ fun showHighlightColorsPreferenceDialog(
     dialog.setOnShowListener {
         val applyButton = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
         fun refreshApplyEnabled() {
-            applyButton.isEnabled = rows.count { it.enabled } == Preferences.highlightColorsCount
+            applyButton.isEnabled = selection.canApply
         }
         onSelectionChanged = ::refreshApplyEnabled
         refreshApplyEnabled()
         dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
-            rows.forEach { it.enabled = it.color in HighlightPalette.defaultSelection }
+            selection.reset()
             adapter.notifyDataSetChanged()
             refreshApplyEnabled()
         }
@@ -65,95 +91,147 @@ fun showHighlightColorsPreferenceDialog(
     dialog.show()
 }
 
-private data class HighlightColorRow(
-    val color: HighlightPalette,
-    var enabled: Boolean,
-)
+private fun showCustomHighlightColorDialog(
+    context: Context,
+    isInList: (Int) -> Boolean,
+    onAdd: (Int) -> Unit,
+) {
+    val view = LayoutInflater.from(context).inflate(R.layout.dialog_custom_highlight_color, null)
+    val swatchGrid = view.findViewById<LinearLayout>(R.id.custom_highlight_swatches)
+    val preview = view.findViewById<MaterialCardView>(R.id.custom_highlight_preview)
+    val hexLayout = view.findViewById<TextInputLayout>(R.id.custom_highlight_hex_layout)
+    val hexInput = view.findViewById<TextInputEditText>(R.id.custom_highlight_hex)
+    preview.showColorPreview(null)
+
+    val swatchCells = customHighlightSwatches.chunked(SWATCH_COLUMNS).flatMap { rowColors ->
+        val row = LinearLayout(context)
+        swatchGrid.addView(row)
+        rowColors.map { color ->
+            row.addColorSwatch(color) {
+                hexInput.setText(formatHexColor(color))
+                hexInput.setSelection(hexInput.text?.length ?: 0)
+            }
+        }
+    }
+
+    val dialog = MaterialAlertDialogBuilder(context)
+        .setTitle(R.string.highlight_custom_color_title)
+        .setView(view)
+        .setPositiveButton(R.string.highlight_custom_color_add, null)
+        .setNegativeButton(R.string.cancel, null)
+        .create()
+
+    fun enteredColor(): Int? = parseHexColor(hexInput.text?.toString().orEmpty())
+
+    fun refresh() {
+        val text = hexInput.text?.toString().orEmpty().trim()
+        val color = enteredColor()
+        preview.showColorPreview(color)
+        swatchCells.forEachIndexed { index, cell -> cell.isSelected = customHighlightSwatches[index] == color }
+        hexLayout.error = when {
+            color != null && isInList(color) -> context.getString(R.string.highlight_custom_color_duplicate)
+            color == null && text.removePrefix("#").length >= HEX_DIGITS -> context.getString(R.string.highlight_custom_color_invalid)
+            else -> null
+        }
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE)?.isEnabled = color != null && !isInList(color)
+    }
+
+    fun submit() {
+        val color = enteredColor() ?: return
+        if (isInList(color)) return
+        onAdd(color)
+        dialog.dismiss()
+    }
+
+    hexInput.doAfterTextChanged { refresh() }
+    hexInput.setOnEditorActionListener { _, actionId, _ ->
+        if (actionId != EditorInfo.IME_ACTION_DONE) return@setOnEditorActionListener false
+        submit()
+        true
+    }
+    dialog.setOnShowListener {
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener { submit() }
+        refresh()
+    }
+    dialog.show()
+}
 
 private class HighlightColorAdapter(
-    private val rows: MutableList<HighlightColorRow>,
+    private val selection: HighlightColorSelection,
     private val onSelectionChanged: () -> Unit,
-) : RecyclerView.Adapter<HighlightColorViewHolder>() {
+    private val onAddCustom: () -> Unit,
+) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): HighlightColorViewHolder {
-        return HighlightColorViewHolder(parent.createColorRowView())
+    override fun getItemViewType(position: Int): Int {
+        return if (position < selection.rows.size) VIEW_TYPE_COLOR else VIEW_TYPE_ADD
     }
 
-    override fun onBindViewHolder(holder: HighlightColorViewHolder, position: Int) {
-        holder.bind(rows[position], ::requestToggle)
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        val inflater = LayoutInflater.from(parent.context)
+        return if (viewType == VIEW_TYPE_COLOR) {
+            HighlightColorViewHolder(SettingsHighlightColorRowBinding.inflate(inflater, parent, false))
+        } else {
+            object : RecyclerView.ViewHolder(
+                SettingsHighlightColorAddRowBinding.inflate(inflater, parent, false).root
+            ) {}
+        }
     }
 
-    override fun getItemCount() = rows.size
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+        if (holder is HighlightColorViewHolder) {
+            holder.bind(selection.rows[position], ::requestToggle, ::removeCustom)
+        } else {
+            holder.itemView.setOnClickListener { onAddCustom() }
+        }
+    }
+
+    override fun getItemCount() = selection.rows.size + 1
 
     private fun requestToggle(row: HighlightColorRow): Boolean {
-        val target = !row.enabled
-        val selectedCount = rows.count { it.enabled }
-        if (target && selectedCount >= Preferences.highlightColorsCount) return false
-        row.enabled = target
+        if (!selection.toggle(row)) return false
         onSelectionChanged()
         return true
+    }
+
+    private fun removeCustom(row: HighlightColorRow) {
+        val position = selection.rows.indexOf(row)
+        if (position < 0 || !selection.removeCustom(row)) return
+        notifyItemRemoved(position)
+        onSelectionChanged()
     }
 }
 
 private class HighlightColorViewHolder(
-    view: View,
-) : RecyclerView.ViewHolder(view) {
+    private val binding: SettingsHighlightColorRowBinding,
+) : RecyclerView.ViewHolder(binding.root) {
 
-    private val checkbox = view.findViewWithTag<MaterialCheckBox>(CHECKBOX_TAG)
-    private val swatch = view.findViewWithTag<View>(SWATCH_TAG)
-    private val title = view.findViewWithTag<TextView>(TITLE_TAG)
-
-    fun bind(row: HighlightColorRow, requestToggle: (HighlightColorRow) -> Boolean) {
-        checkbox.isChecked = row.enabled
-        (swatch.background as GradientDrawable).setColor(row.color.colorValue)
-        title.text = itemView.context.getString(row.color.nameRes)
+    fun bind(
+        row: HighlightColorRow,
+        requestToggle: (HighlightColorRow) -> Boolean,
+        removeCustom: (HighlightColorRow) -> Unit,
+    ) {
+        val context = itemView.context
+        binding.highlightColorCheckBox.isChecked = row.enabled
+        itemView.isActivated = row.enabled
+        binding.highlightColorSwatch.setCardBackgroundColor(row.color)
+        val name = row.preset?.let { context.getString(it.nameRes) } ?: formatHexColor(row.color)
+        binding.highlightColorTitle.text = name
+        binding.highlightColorRemove.isVisible = row.isCustom
+        binding.highlightColorRemove.contentDescription = context.getString(R.string.highlight_colors_remove_custom, name)
+        binding.highlightColorRemove.setOnClickListener { removeCustom(row) }
         itemView.setOnClickListener {
             if (requestToggle(row)) {
-                checkbox.isChecked = row.enabled
+                binding.highlightColorCheckBox.isChecked = row.enabled
+                itemView.isActivated = row.enabled
             } else {
-                val context = itemView.context
                 val message = context.getString(R.string.highlight_colors_max_toast, Preferences.highlightColorsCount)
-                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                toast(context, message, Toast.LENGTH_SHORT)
             }
         }
     }
 }
 
-private fun ViewGroup.createColorRowView(): View {
-    val context = context
-    return selectionDialogRow(
-        listOf(
-            MaterialCheckBox(context).apply {
-                tag = CHECKBOX_TAG
-                isClickable = false
-                isFocusable = false
-            },
-            View(context).apply {
-                tag = SWATCH_TAG
-                val outlineColor = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOutline)
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setStroke(context.dp(1), outlineColor)
-                }
-                layoutParams = LinearLayout.LayoutParams(context.dp(24), context.dp(24)).apply {
-                    marginStart = context.dp(8)
-                    marginEnd = context.dp(16)
-                }
-            },
-            TextView(context).apply {
-                tag = TITLE_TAG
-                setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface))
-                textSize = 16f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            },
-        )
-    )
-}
-
-private fun Context.dp(value: Int): Int {
-    return (value * resources.displayMetrics.density).toInt()
-}
-
-private const val CHECKBOX_TAG = "checkbox"
-private const val SWATCH_TAG = "swatch"
-private const val TITLE_TAG = "title"
+private const val VIEW_TYPE_COLOR = 0
+private const val VIEW_TYPE_ADD = 1
+private const val SWATCH_COLUMNS = 6
+private const val HEX_DIGITS = 6

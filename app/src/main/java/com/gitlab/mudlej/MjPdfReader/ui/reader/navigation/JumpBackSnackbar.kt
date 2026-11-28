@@ -2,15 +2,19 @@
 
 package com.gitlab.mudlej.MjPdfReader.ui.reader.navigation
 
+import android.view.LayoutInflater
 import android.view.View
-import android.widget.TextView
+import android.view.ViewGroup
 import com.gitlab.mudlej.MjPdfReader.R
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
+import com.gitlab.mudlej.MjPdfReader.databinding.SnackbarJumpBackHideButtonBinding
 import com.google.android.material.snackbar.Snackbar
 
 class JumpBackSnackbar(private val root: View) {
 
     private var active: Snackbar? = null
+    private var lastShow: (() -> Unit)? = null
+    private var setAsideShow: (() -> Unit)? = null
 
     val isShowing: Boolean
         get() = active != null
@@ -19,6 +23,7 @@ class JumpBackSnackbar(private val root: View) {
         message: String,
         onDone: (() -> Unit)? = null,
         dismissOnTap: Boolean = true,
+        onHideForSession: (() -> Unit)? = null,
         onTap: () -> Unit,
     ) {
         active?.dismiss()
@@ -31,21 +36,47 @@ class JumpBackSnackbar(private val root: View) {
                 }
             }
         })
-        snackbar.setAction(root.context.getString(R.string.done)) {
+        snackbar.setAction(root.context.getString(R.string.cleared_done)) {
             onDone?.invoke()
             snackbar.dismiss()
         }
-        val textView = snackbar.view.findViewById<View>(com.google.android.material.R.id.snackbar_text) as TextView
-        textView.setOnClickListener {
+        val messageView = snackbar.actionMessage {
             if (dismissOnTap) {
                 snackbar.dismiss()
             }
             onTap()
         }
+        if (onHideForSession != null) {
+            val content = messageView.parent as ViewGroup
+            val hide = SnackbarJumpBackHideButtonBinding.inflate(LayoutInflater.from(content.context), content, false).root
+            hide.setOnClickListener {
+                snackbar.dismiss()
+                onHideForSession()
+            }
+            content.addView(hide)
+        }
+        setAsideShow = null
+        lastShow = { show(message, onDone, dismissOnTap, onHideForSession, onTap) }
         snackbar.show()
     }
 
+    fun setAside() {
+        val snackbar = active ?: return
+        setAsideShow = lastShow
+        active = null
+        snackbar.dismiss()
+    }
+
+    fun bringBack() {
+        val again = setAsideShow ?: return
+        setAsideShow = null
+        if (root.isAttachedToWindow) {
+            again()
+        }
+    }
+
     fun dismiss() {
+        setAsideShow = null
         active?.dismiss()
         active = null
     }

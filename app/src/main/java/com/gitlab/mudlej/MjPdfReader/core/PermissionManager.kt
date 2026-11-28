@@ -10,12 +10,15 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import androidx.annotation.StringRes
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.os.bundleOf
 import com.gitlab.mudlej.MjPdfReader.BuildConfig
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.debug.StorageAccessOverride
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
 class PermissionManager(
@@ -25,28 +28,59 @@ class PermissionManager(
 
     private var lastKnownAccess = hasFullAccess()
     private var legacyDeniedPermanently = false
+    private val followUps = mutableMapOf<String, () -> Unit>()
+    private var pendingFollowUp: String? =
+        activity.savedStateRegistry.consumeRestoredStateForKey(SAVED_STATE_KEY)?.getString(PENDING_FOLLOW_UP_KEY)
 
-    fun hasFullAccess(): Boolean = hasFullAccess(activity)
-
-    fun recheck() {
-        val access = hasFullAccess()
-        if (access != lastKnownAccess) {
-            lastKnownAccess = access
-            onAccessChanged(access)
+    init {
+        activity.savedStateRegistry.registerSavedStateProvider(SAVED_STATE_KEY) {
+            bundleOf(PENDING_FOLLOW_UP_KEY to pendingFollowUp)
         }
     }
 
-    fun requestFullAccess() {
+    fun registerFollowUp(key: String, action: () -> Unit) {
+        followUps[key] = action
+    }
+
+    fun hasFullAccess(): Boolean = hasFullAccess(activity)
+
+    fun recheck(): Boolean {
+        val access = hasFullAccess()
+        if (access == lastKnownAccess) {
+            return false
+        }
+        lastKnownAccess = access
+        onAccessChanged(access)
+        return true
+    }
+
+    fun requestFullAccess(
+        @StringRes messageRes: Int = R.string.storage_permission_rationale_message,
+        followUpKey: String? = null,
+    ) {
         if (hasFullAccess()) {
             recheck()
+            followUpKey?.let { followUps[it] }?.invoke()
             return
         }
         MaterialAlertDialogBuilder(activity)
             .setTitle(R.string.storage_permission_rationale_title)
-            .setMessage(R.string.storage_permission_rationale_message)
-            .setPositiveButton(R.string.storage_permission_continue) { _, _ -> launchAccessRequest() }
+            .setMessage(messageRes)
+            .setPositiveButton(R.string.storage_permission_continue) { _, _ ->
+                pendingFollowUp = followUpKey
+                launchAccessRequest()
+            }
             .setNegativeButton(R.string.storage_permission_not_now, null)
             .show()
+    }
+
+    private fun finishAccessRequest() {
+        recheck()
+        val pending = pendingFollowUp?.let { followUps[it] }
+        pendingFollowUp = null
+        if (pending != null && hasFullAccess()) {
+            pending()
+        }
     }
 
     private fun launchAccessRequest() {
@@ -88,11 +122,12 @@ class PermissionManager(
                 return
             }
         }
+        pendingFollowUp = null
     }
 
     private val settingsLauncher =
         activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            recheck()
+            finishAccessRequest()
         }
 
     private val legacyPermissionLauncher =
@@ -104,18 +139,25 @@ class PermissionManager(
             ) {
                 legacyDeniedPermanently = true
             }
-            recheck()
+            finishAccessRequest()
         }
 
     companion object {
 
+        private const val SAVED_STATE_KEY = "PermissionManager"
+        private const val PENDING_FOLLOW_UP_KEY = "pendingFollowUp"
+
         fun hasFullAccess(context: Context): Boolean {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Environment.isExternalStorageManager()
             } else {
                 ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
                     PackageManager.PERMISSION_GRANTED
             }
+            if (BuildConfig.DEBUG) {
+                return StorageAccessOverride.apply(granted)
+            }
+            return granted
         }
     }
 }

@@ -10,6 +10,7 @@ enum class ConfigurableAction(
     val id: String,
     @StringRes val titleRes: Int,
     @DrawableRes val iconRes: Int,
+    @StringRes val availabilityNoteRes: Int? = null,
 ) {
     NONE("none", R.string.none, 0),
     FULLSCREEN("fullscreen", R.string.full_screen, R.drawable.ic_fullscreen_grey),
@@ -17,17 +18,27 @@ enum class ConfigurableAction(
     ROTATE("rotate", R.string.rotate, R.drawable.ic_screen_rotate),
     BRIGHTNESS("brightness", R.string.brightness, R.drawable.ic_brightness),
     AUTO_SCROLL("auto_scroll", R.string.auto_scroll, R.drawable.ic_auto_scroll),
-    HORIZONTAL_LOCK("horizontal_lock", R.string.horizontal_lock_action, R.drawable.ic_horizontal_swipe),
-    READING_DIRECTION("reading_direction", R.string.reading_direction, R.drawable.ic_horizontal_swipe),
+    HORIZONTAL_LOCK("horizontal_lock", R.string.horizontal_lock_action, R.drawable.ic_horizontal_lock),
+    READING_DIRECTION(
+        "reading_direction",
+        R.string.reading_direction,
+        R.drawable.ic_reading_direction,
+        R.string.reading_direction_availability_note,
+    ),
     ZOOM_LOCK("zoom_lock", R.string.zoom_lock, R.drawable.ic_zoom_out),
     CROP_MARGINS("crop_margins", R.string.crop_margins, R.drawable.ic_crop_margins),
-    DUAL_PAGE("dual_page", R.string.dual_page_mode_title, R.drawable.ic_dual_page),
+    DUAL_PAGE(
+        "dual_page",
+        R.string.dual_page_mode_title,
+        R.drawable.ic_dual_page,
+        R.string.dual_page_availability_note,
+    ),
     SCREENSHOT("screenshot", R.string.screenshot, R.drawable.ic_screenshot),
     TOGGLE_LABELS("toggle_labels", R.string.hide_labels, R.drawable.ic_double_arrow_left),
     SWITCH_THEME("switch_theme", R.string.switch_theme, R.drawable.ic_toggle_theme),
-    NAV_BACK("nav_back", R.string.nav_back, R.drawable.ic_nav_back),
-    NAV_FORWARD("nav_forward", R.string.nav_forward, R.drawable.ic_nav_forward),
-    NAV_HISTORY("nav_history", R.string.navigation_history, R.drawable.ic_history),
+    JUMP_BACK("nav_back", R.string.jump_back, R.drawable.ic_jump_back),
+    JUMP_FORWARD("nav_forward", R.string.jump_forward, R.drawable.ic_jump_forward),
+    NAVIGATION_HISTORY("nav_history", R.string.navigation_history, R.drawable.ic_history),
     RELOAD("reload", R.string.reload_pdf, R.drawable.ic_refresh),
     OPEN_LOCAL("open_local", R.string.open_another_pdf, R.drawable.ic_folder),
     OPEN_ONLINE("open_online", R.string.open_online_pdf, R.drawable.ic_link),
@@ -36,6 +47,7 @@ enum class ConfigurableAction(
     EXTRACT_TEXT("extract_text", R.string.copy_page_text, R.drawable.ic_copy),
     TEXT_MODE("text_mode", R.string.text_mode, R.drawable.ic_text),
     SHARE("share", R.string.share_file, R.drawable.ic_share),
+    SAVE_COPY("save_copy", R.string.save_copy, R.drawable.ic_save),
     SETTINGS("settings", R.string.settings, R.drawable.ic_settings),
     FILE_METADATA("file_metadata", R.string.file_metadata, R.drawable.meta_info),
     ABOUT("about", R.string.action_about, R.drawable.info_icon),
@@ -46,9 +58,11 @@ enum class ConfigurableAction(
     USER_HIGHLIGHTS("user_highlights", R.string.user_highlights_title, R.drawable.ic_highlight),
     LINKS_IN_FILE("links_in_file", R.string.links_in_file, R.drawable.ic_links_in_file),
     PRINT("print", R.string.print_file, R.drawable.ic_print),
+    ADD_TO_HOME_SCREEN("add_to_home_screen", R.string.add_to_home_screen, R.drawable.ic_add_to_home_screen),
     ADD_SIGNATURE("add_signature", R.string.add_signature, R.drawable.ic_signature),
+    ADD_NOTE("add_note", R.string.add_note, R.drawable.ic_comment_add),
     INCOGNITO("incognito", R.string.incognito, R.drawable.ic_incognito),
-    PAGE_BACKGROUND_COLOR("page_background_color", R.string.page_background_color, R.drawable.ic_color_palate);
+    PAGE_BACKGROUND_COLOR("page_background_color", R.string.page_background_title, R.drawable.ic_color_palate);
 
     companion object {
         val toolbarActions = listOf(
@@ -61,9 +75,9 @@ enum class ConfigurableAction(
             ZOOM_LOCK,
             HORIZONTAL_LOCK,
             READING_DIRECTION,
-            NAV_BACK,
-            NAV_FORWARD,
-            NAV_HISTORY,
+            JUMP_BACK,
+            JUMP_FORWARD,
+            NAVIGATION_HISTORY,
             GO_TO_PAGE,
             TABLE_OF_CONTENTS,
             SEARCH,
@@ -73,15 +87,19 @@ enum class ConfigurableAction(
             USER_NOTES,
             USER_HIGHLIGHTS,
             ADD_SIGNATURE,
+            ADD_NOTE,
             LINKS_IN_FILE,
             OPEN_LOCAL,
             OPEN_ONLINE,
             RELOAD,
             SHARE,
+            SAVE_COPY,
             PRINT,
+            ADD_TO_HOME_SCREEN,
             SCREENSHOT,
             FILE_METADATA,
             INCOGNITO,
+            PAGE_BACKGROUND_COLOR,
             SETTINGS,
             ABOUT,
         )
@@ -89,6 +107,7 @@ enum class ConfigurableAction(
         val fullScreenOverlayActions = listOf(
             BRIGHTNESS,
             SWITCH_THEME,
+            PAGE_BACKGROUND_COLOR,
             ROTATE,
             CROP_MARGINS,
             DUAL_PAGE,
@@ -96,9 +115,9 @@ enum class ConfigurableAction(
             HORIZONTAL_LOCK,
             READING_DIRECTION,
             AUTO_SCROLL,
-            NAV_BACK,
-            NAV_FORWARD,
-            NAV_HISTORY,
+            JUMP_BACK,
+            JUMP_FORWARD,
+            NAVIGATION_HISTORY,
             GO_TO_PAGE,
             TABLE_OF_CONTENTS,
             SEARCH,
@@ -106,10 +125,11 @@ enum class ConfigurableAction(
             BOOKMARK_PAGE,
             USER_BOOKMARKS,
             RELOAD,
+            SHARE,
+            PRINT,
             SCREENSHOT,
             INCOGNITO,
             TOGGLE_LABELS,
-            PAGE_BACKGROUND_COLOR,
         )
 
         val shortcutBarActions = listOf(
@@ -121,9 +141,9 @@ enum class ConfigurableAction(
             ZOOM_LOCK,
             HORIZONTAL_LOCK,
             READING_DIRECTION,
-            NAV_BACK,
-            NAV_FORWARD,
-            NAV_HISTORY,
+            JUMP_BACK,
+            JUMP_FORWARD,
+            NAVIGATION_HISTORY,
             GO_TO_PAGE,
             TABLE_OF_CONTENTS,
             SEARCH,
@@ -134,15 +154,19 @@ enum class ConfigurableAction(
             USER_NOTES,
             USER_HIGHLIGHTS,
             ADD_SIGNATURE,
+            ADD_NOTE,
             LINKS_IN_FILE,
             OPEN_LOCAL,
             OPEN_ONLINE,
             RELOAD,
             SHARE,
+            SAVE_COPY,
             PRINT,
+            ADD_TO_HOME_SCREEN,
             SCREENSHOT,
             FILE_METADATA,
             INCOGNITO,
+            PAGE_BACKGROUND_COLOR,
             SETTINGS,
             ABOUT,
         )
@@ -163,6 +187,59 @@ enum class ConfigurableAction(
 
         val defaultShortcutBarActionIds = defaultShortcutBarSelectedActions.map { it.id }.toSet()
 
+        val readerMenuQuickActions = listOf(
+            SEARCH,
+            GO_TO_PAGE,
+            TABLE_OF_CONTENTS,
+            BOOKMARK_PAGE,
+            USER_BOOKMARKS,
+            USER_HIGHLIGHTS,
+            USER_NOTES,
+            SWITCH_THEME,
+            PAGE_BACKGROUND_COLOR,
+            CROP_MARGINS,
+            TEXT_MODE,
+            FULLSCREEN,
+            READING_DIRECTION,
+            SCREENSHOT,
+            EXTRACT_TEXT,
+            LINKS_IN_FILE,
+            ADD_SIGNATURE,
+            ADD_NOTE,
+            OPEN_LOCAL,
+            OPEN_ONLINE,
+            RELOAD,
+            FILE_METADATA,
+            SHARE,
+            SAVE_COPY,
+            PRINT,
+            ADD_TO_HOME_SCREEN,
+            INCOGNITO,
+            SETTINGS,
+            ABOUT,
+        )
+
+        val defaultReaderMenuQuickSelectedActions = listOf(
+            SEARCH,
+            GO_TO_PAGE,
+            TABLE_OF_CONTENTS,
+            SWITCH_THEME,
+            BOOKMARK_PAGE,
+            USER_BOOKMARKS,
+            USER_HIGHLIGHTS,
+            USER_NOTES,
+            ADD_SIGNATURE,
+            TEXT_MODE,
+            SHARE,
+            SETTINGS,
+        )
+
+        val defaultReaderMenuQuickOrder = defaultReaderMenuQuickSelectedActions + readerMenuQuickActions.filterNot {
+            defaultReaderMenuQuickSelectedActions.contains(it)
+        }
+
+        val defaultReaderMenuQuickActionIds = defaultReaderMenuQuickSelectedActions.map { it.id }.toSet()
+
         val requiredFullScreenOverlayActionIds = setOf(EXIT_FULLSCREEN.id)
 
         val defaultFullScreenOverlayOrder = listOf(EXIT_FULLSCREEN) + fullScreenOverlayActions
@@ -177,14 +254,13 @@ enum class ConfigurableAction(
             TABLE_OF_CONTENTS.id,
             SCREENSHOT.id,
             TOGGLE_LABELS.id,
-            PAGE_BACKGROUND_COLOR.id,
         ) + requiredFullScreenOverlayActionIds
 
         val dynamicFullScreenOverlayActions = listOf(
             SWITCH_THEME,
-            NAV_BACK,
-            NAV_FORWARD,
-            NAV_HISTORY,
+            JUMP_BACK,
+            JUMP_FORWARD,
+            NAVIGATION_HISTORY,
             RELOAD,
             CROP_MARGINS,
             DUAL_PAGE,
@@ -195,6 +271,8 @@ enum class ConfigurableAction(
             TABLE_OF_CONTENTS,
             BOOKMARK_PAGE,
             USER_BOOKMARKS,
+            SHARE,
+            PRINT,
             INCOGNITO,
             PAGE_BACKGROUND_COLOR,
         )

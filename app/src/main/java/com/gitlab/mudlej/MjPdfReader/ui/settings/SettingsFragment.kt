@@ -9,8 +9,9 @@ import android.os.Bundle
 import android.os.CountDownTimer
 import android.provider.DocumentsContract
 import android.text.format.Formatter
-import android.widget.FrameLayout
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.Preference
 import androidx.preference.PreferenceCategory
@@ -18,7 +19,11 @@ import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.PreferenceGroup
 import androidx.preference.PreferenceScreen
 import android.widget.Toast
+import com.gitlab.mudlej.MjPdfReader.BuildConfig
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.debug.BackupDebugHooks
+import com.gitlab.mudlej.MjPdfReader.core.ui.launchPicker
+import com.gitlab.mudlej.MjPdfReader.core.ui.toast
 import com.gitlab.mudlej.MjPdfReader.data.Preferences
 import com.gitlab.mudlej.MjPdfReader.data.ReadingLayout
 import com.gitlab.mudlej.MjPdfReader.data.resolveReadingLayout
@@ -36,11 +41,11 @@ import com.gitlab.mudlej.MjPdfReader.data.annotation.AnnotationJournal
 import com.gitlab.mudlej.MjPdfReader.data.signature.SignatureStore
 import com.gitlab.mudlej.MjPdfReader.data.translation.DictionaryInstaller
 import com.gitlab.mudlej.MjPdfReader.data.translation.DictionaryStore
+import com.gitlab.mudlej.MjPdfReader.databinding.SettingsDialogProgressBinding
 import com.gitlab.mudlej.MjPdfReader.core.ui.confirmDialog
+import com.gitlab.mudlej.MjPdfReader.core.ui.destructiveDialogBuilder
 import com.gitlab.mudlej.MjPdfReader.ui.home.CoverCache
-import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.timepicker.MaterialTimePicker
 import com.google.android.material.timepicker.TimeFormat
 import kotlinx.coroutines.CancellationException
@@ -64,6 +69,8 @@ class SettingsFragment : PreferenceFragmentCompat() {
     private lateinit var preferenceFactory: SettingsPreferenceFactory
     private lateinit var appPreferences: Preferences
     private var searchQuery = ""
+    private val rowBases = mutableMapOf<String, RowBase>()
+    private var appliedOverrides: Map<String, Int> = emptyMap()
     private var pendingExportToFolder = false
     private var pendingAutoBackupEnable = false
     private var exportOptions = BackupExportOptions(
@@ -78,6 +85,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
     private val historyCleaner by lazy {
         val appContext = requireContext().applicationContext
         HistoryCleaner(
+            appContext,
             PdfRepository(AppDatabase.getInstance(appContext)),
             AnnotationJournal(appContext),
             SignatureStore(appContext),
@@ -90,12 +98,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
         if (uri != null) {
             onBackupFolderPicked(uri)
         } else {
-            pendingExportToFolder = false
-            if (pendingAutoBackupEnable) {
-                pendingAutoBackupEnable = false
-                appPreferences.setAutoBackupEnabled(false)
-                rebuildPreferences()
-            }
+            onBackupFolderNotPicked()
         }
     }
     private val importBackupLauncher = registerForActivityResult(
@@ -142,6 +145,15 @@ class SettingsFragment : PreferenceFragmentCompat() {
         super.onSaveInstanceState(outState)
     }
 
+    override fun onResume() {
+        super.onResume()
+        (childFragmentManager.findFragmentByTag(AUTO_BACKUP_TIME_PICKER_TAG) as? MaterialTimePicker)
+            ?.let(::bindAutoBackupTimePicker)
+        if (preferenceFactory.translationAppsChanged()) {
+            rebuildPreferences()
+        }
+    }
+
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         appPreferences = Preferences(requireNotNull(preferenceManager.sharedPreferences))
         preferenceFactory = SettingsPreferenceFactory(this, appPreferences)
@@ -151,7 +163,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
     fun setSearchQuery(query: String) {
         searchQuery = query
         if (isAdded && ::preferenceFactory.isInitialized && page == null) {
-            rebuildPreferences()
+            rebuildPreferences(keepScrollPosition = false)
         }
     }
 
@@ -160,28 +172,51 @@ class SettingsFragment : PreferenceFragmentCompat() {
     fun refreshPreferencesAfterChange() {
         listView.post {
             if (isAdded) {
-                rebuildPreferences()
+                refreshReadingLayoutOverrides()
             }
         }
     }
 
-    private fun rebuildPreferences() {
+    private fun refreshReadingLayoutOverrides() {
+        val overridden = resolveReadingLayout(appPreferences).overridden
+        (appliedOverrides.keys + overridden.keys).forEach { key ->
+            if (appliedOverrides[key] == overridden[key]) {
+                return@forEach
+            }
+            val preference = findPreference<Preference>(key) ?: return@forEach
+            val base = rowBases[key] ?: return@forEach
+            preference.isEnabled = base.enabled
+            preference.summary = base.summary
+            overridden[key]?.let { reasonRes -> markOverridden(preference, reasonRes) }
+        }
+        appliedOverrides = overridden
+    }
+
+    private fun rebuildPreferences(keepScrollPosition: Boolean = true) {
+        val list = view?.let { listView }
+        val scrollState = if (keepScrollPosition) list?.layoutManager?.onSaveInstanceState() else null
         val screen = preferenceManager.createPreferenceScreen(requireContext())
         val currentPage = page
         val layout = resolveReadingLayout(appPreferences)
+        rowBases.clear()
+        appliedOverrides = layout.overridden
         if (currentPage == null) {
             buildRootScreen(screen, layout)
         } else {
             buildPageScreen(screen, currentPage, layout)
         }
         preferenceScreen = screen
+        if (list != null && scrollState != null) {
+            list.post { list.layoutManager?.onRestoreInstanceState(scrollState) }
+        }
     }
 
     private fun buildRootScreen(screen: PreferenceScreen, layout: ReadingLayout) {
         val query = searchQuery.trim()
         if (query.isBlank()) {
-            SettingsPage.values().forEach { page ->
-                screen.addPreference(preferenceFactory.navigationPreference(page, ::selectPage))
+            SettingsPage.entries.groupBy { it.group }.values.forEachIndexed { index, pages ->
+                val target = if (index == 0) screen else untitledSection(screen)
+                pages.forEach { page -> target.addPreference(preferenceFactory.navigationPreference(page, ::selectPage)) }
             }
             return
         }
@@ -205,35 +240,48 @@ class SettingsFragment : PreferenceFragmentCompat() {
         var target: PreferenceGroup = screen
         var currentSection: Int? = null
         var emittedAny = false
-        preferenceFactory.entriesFor(page).forEach { entry ->
-            val preference = entry.createPreference(preferenceFactory, breadcrumb = null)
-            if (!preference.isVisible) {
-                return@forEach
+        groupBySection(preferenceFactory.entriesFor(page)).forEach { (section, entries) ->
+            entries.forEach entryLoop@ { entry ->
+                val preference = entry.createPreference(preferenceFactory, breadcrumb = null)
+                if (!preference.isVisible) {
+                    return@entryLoop
+                }
+                if (!emittedAny || section != currentSection) {
+                    emittedAny = true
+                    currentSection = section
+                    target = section?.let { sectionRes ->
+                        PreferenceCategory(requireContext()).apply {
+                            setTitle(sectionRes)
+                            isIconSpaceReserved = false
+                            screen.addPreference(this)
+                        }
+                    } ?: screen
+                }
+                applyReadingLayoutOverride(preference, layout)
+                target.addPreference(preference)
             }
-            if (!emittedAny || entry.sectionRes != currentSection) {
-                emittedAny = true
-                currentSection = entry.sectionRes
-                target = entry.sectionRes?.let { sectionRes ->
-                    PreferenceCategory(requireContext()).apply {
-                        setTitle(sectionRes)
-                        isIconSpaceReserved = false
-                        screen.addPreference(this)
-                    }
-                } ?: screen
-            }
-            applyReadingLayoutOverride(preference, layout)
-            target.addPreference(preference)
+        }
+    }
+
+    private fun untitledSection(screen: PreferenceScreen): PreferenceGroup {
+        return PreferenceCategory(requireContext()).apply {
+            isIconSpaceReserved = false
+            screen.addPreference(this)
         }
     }
 
     private fun applyReadingLayoutOverride(preference: Preference, layout: ReadingLayout) {
-        layout.overridden[preference.key]?.let { reasonRes ->
-            preference.isEnabled = false
-            val reason = getString(R.string.overridden_by, getString(reasonRes))
-            val summary = preference.summary
-            preference.summary = if (summary.isNullOrBlank()) reason else "$summary\n$reason"
-        }
+        preference.key?.let { key -> rowBases.getOrPut(key) { RowBase(preference.isEnabled, preference.summary) } }
+        layout.overridden[preference.key]?.let { reasonRes -> markOverridden(preference, reasonRes) }
     }
+
+    private fun markOverridden(preference: Preference, reasonRes: Int) {
+        preference.isEnabled = false
+        val reason = getString(R.string.overridden_by, getString(reasonRes))
+        preference.summary = mergeOverrideSummary(preference.summary, reason)
+    }
+
+    private class RowBase(val enabled: Boolean, val summary: CharSequence?)
 
     private fun selectPage(page: SettingsPage) {
         navigation?.onSettingsPageSelected(page)
@@ -246,10 +294,23 @@ class SettingsFragment : PreferenceFragmentCompat() {
         }
     }
 
-    fun startPickBackupFolder() {
+    fun startPickBackupFolder(): Boolean {
         val initialUri = DocumentsContract.buildDocumentUri(
             "com.android.externalstorage.documents", "primary:Documents")
-        backupFolderPickerLauncher.launch(initialUri)
+        return backupFolderPickerLauncher.launchPicker(initialUri) {
+            pendingExportToFolder = false
+            pendingAutoBackupEnable = false
+            toast(requireContext(), R.string.toast_pick_file_error, Toast.LENGTH_LONG)
+        }
+    }
+
+    private fun onBackupFolderNotPicked() {
+        pendingExportToFolder = false
+        if (pendingAutoBackupEnable) {
+            pendingAutoBackupEnable = false
+            appPreferences.setAutoBackupEnabled(false)
+            rebuildPreferences()
+        }
     }
 
     private fun onBackupFolderPicked(uri: android.net.Uri) {
@@ -267,18 +328,18 @@ class SettingsFragment : PreferenceFragmentCompat() {
         }
     }
 
-    fun onAutoBackupToggled(enabled: Boolean) {
+    fun onAutoBackupToggled(enabled: Boolean): Boolean {
         if (!enabled) {
             pendingAutoBackupEnable = false
             AutoBackupScheduler.cancel(requireContext())
-            return
+            return true
         }
         if (appPreferences.getBackupFolderTreeUri() == null) {
             pendingAutoBackupEnable = true
-            startPickBackupFolder()
-        } else {
-            enableAutoBackup()
+            return startPickBackupFolder()
         }
+        enableAutoBackup()
+        return true
     }
 
     private fun enableAutoBackup() {
@@ -299,6 +360,12 @@ class SettingsFragment : PreferenceFragmentCompat() {
             .setMinute(appPreferences.getAutoBackupMinute())
             .setTitleText(R.string.auto_backup_time_title)
             .build()
+        bindAutoBackupTimePicker(picker)
+        picker.show(childFragmentManager, AUTO_BACKUP_TIME_PICKER_TAG)
+    }
+
+    private fun bindAutoBackupTimePicker(picker: MaterialTimePicker) {
+        picker.clearOnPositiveButtonClickListeners()
         picker.addOnPositiveButtonClickListener {
             appPreferences.setAutoBackupTime(picker.hour, picker.minute)
             if (appPreferences.getAutoBackupEnabled()) {
@@ -306,53 +373,34 @@ class SettingsFragment : PreferenceFragmentCompat() {
             }
             rebuildPreferences()
         }
-        picker.show(childFragmentManager, "autoBackupTimePicker")
     }
 
     fun startBackupImport() {
-        importBackupLauncher.launch(arrayOf("application/json", "application/octet-stream", "text/plain"))
+        importBackupLauncher.launchPicker(arrayOf("application/json", "application/octet-stream", "text/plain")) {
+            toast(requireContext(), R.string.toast_pick_file_error, Toast.LENGTH_LONG)
+        }
     }
 
     fun startClearReadingHistory() {
-        confirmDialog(
-            requireContext(),
-            R.string.clear_reading_history_title,
-            getString(R.string.clear_reading_history_message),
-            R.string.delete,
-        ) {
+        confirmDeletion(R.string.clear_reading_history_title, R.string.clear_reading_history_message) {
             runClearAction { historyCleaner.clearReadingHistory() }
         }
     }
 
     fun startClearSavedPasswords() {
-        confirmDialog(
-            requireContext(),
-            R.string.clear_saved_passwords_title,
-            getString(R.string.clear_saved_passwords_message),
-            R.string.delete,
-        ) {
+        confirmDeletion(R.string.clear_saved_passwords_title, R.string.clear_saved_passwords_message) {
             runClearAction { historyCleaner.clearSavedPasswords() }
         }
     }
 
     fun startClearBookmarks() {
-        confirmDialog(
-            requireContext(),
-            R.string.clear_bookmarks_title,
-            getString(R.string.clear_bookmarks_message),
-            R.string.delete,
-        ) {
+        confirmDeletion(R.string.clear_bookmarks_title, R.string.clear_bookmarks_message) {
             runClearAction { historyCleaner.clearBookmarks() }
         }
     }
 
     fun startClearAnnotationJournals() {
-        confirmDialog(
-            requireContext(),
-            R.string.clear_annotation_journals_title,
-            getString(R.string.clear_annotation_journals_message),
-            R.string.delete,
-        ) {
+        confirmDeletion(R.string.clear_annotation_journals_title, R.string.clear_annotation_journals_message) {
             runClearAction {
                 historyCleaner.clearAnnotationJournalsAndSignature()
                 null
@@ -376,12 +424,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
     }
 
     fun startDictionaryDelete() {
-        confirmDialog(
-            requireContext(),
-            R.string.dictionary_delete_title,
-            getString(R.string.dictionary_delete_message),
-            R.string.delete,
-        ) {
+        confirmDeletion(R.string.dictionary_delete_title, R.string.dictionary_delete_message) {
             val appContext = requireContext().applicationContext
             viewLifecycleOwner.lifecycleScope.launch {
                 withContext(Dispatchers.IO) { DictionaryStore.delete(appContext) }
@@ -392,22 +435,17 @@ class SettingsFragment : PreferenceFragmentCompat() {
         }
     }
 
+    private fun confirmDeletion(titleRes: Int, messageRes: Int, onConfirm: () -> Unit) {
+        confirmDialog(requireContext(), titleRes, getString(messageRes), R.string.delete, destructive = true, onConfirm = onConfirm)
+    }
+
     private fun runDictionaryDownload() {
-        val density = resources.displayMetrics.density
-        val progressIndicator = LinearProgressIndicator(requireContext()).apply {
-            isIndeterminate = true
-        }
-        val container = FrameLayout(requireContext()).apply {
-            setPadding((24 * density).toInt(), (24 * density).toInt(), (24 * density).toInt(), 0)
-            addView(
-                progressIndicator,
-                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT),
-            )
-        }
+        val progressBinding = SettingsDialogProgressBinding.inflate(layoutInflater)
+        val progressIndicator = progressBinding.settingsProgress
         var job: Job? = null
         val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.dictionary_downloading)
-            .setView(container)
+            .setView(progressBinding.root)
             .setNegativeButton(R.string.cancel, null)
             .setCancelable(false)
             .create()
@@ -446,7 +484,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
                 throw e
             } catch (e: Exception) {
                 if (isAdded) {
-                    Toast.makeText(requireContext(), R.string.clear_data_failed, Toast.LENGTH_SHORT).show()
+                    toast(requireContext(), R.string.clear_data_failed, Toast.LENGTH_SHORT)
                 }
                 return@launch
             }
@@ -455,7 +493,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
             }
             val message = count?.let { resources.getQuantityString(R.plurals.cleared_entries, it, it) }
                 ?: getString(R.string.cleared_done)
-            Toast.makeText(requireContext(), message, Toast.LENGTH_SHORT).show()
+            toast(requireContext(), message, Toast.LENGTH_SHORT)
         }
     }
 
@@ -469,7 +507,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
             }
             if (folder == null) {
                 if (configuredFolderUri != null) {
-                    Toast.makeText(requireContext(), R.string.backup_folder_unavailable, Toast.LENGTH_SHORT).show()
+                    toast(requireContext(), R.string.backup_folder_unavailable, Toast.LENGTH_SHORT)
                 }
                 pendingExportToFolder = true
                 startPickBackupFolder()
@@ -572,7 +610,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
     }
 
     private fun showImportWipeWarning(onConfirm: () -> Unit) {
-        val dialog = MaterialAlertDialogBuilder(requireContext())
+        val dialog = destructiveDialogBuilder(requireContext())
             .setTitle(R.string.backup_import_title)
             .setMessage(R.string.backup_import_wipe_warning)
             .setPositiveButton(R.string.backup_import_wipe_action) { _, _ -> onConfirm() }
@@ -580,9 +618,15 @@ class SettingsFragment : PreferenceFragmentCompat() {
             .create()
         dialog.setOnShowListener {
             val confirmButton = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
-            confirmButton.setTextColor(MaterialColors.getColor(confirmButton, androidx.appcompat.R.attr.colorError))
             confirmButton.isEnabled = false
             val label = getString(R.string.backup_import_wipe_action)
+            if (BuildConfig.DEBUG) {
+                confirmButton.text = "$label (3)"
+            }
+            BackupDebugHooks.noteWipeWarningShown(
+                confirmButton.text.toString(),
+                initiallyDisabled = !confirmButton.isEnabled,
+            )
             val countdown = object : CountDownTimer(3000, 250) {
                 override fun onTick(millisUntilFinished: Long) {
                     confirmButton.text = "$label (${millisUntilFinished / 1000 + 1})"
@@ -591,6 +635,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
                 override fun onFinish() {
                     confirmButton.text = label
                     confirmButton.isEnabled = true
+                    BackupDebugHooks.noteWipeWarningArmed()
                 }
             }
             countdown.start()
@@ -604,22 +649,20 @@ class SettingsFragment : PreferenceFragmentCompat() {
     }
 
     private fun runImportPipeline(data: BackupData, createSafety: Boolean) {
-        val density = resources.displayMetrics.density
-        val progressIndicator = LinearProgressIndicator(requireContext()).apply {
-            isIndeterminate = true
-        }
-        val container = FrameLayout(requireContext()).apply {
-            setPadding((24 * density).toInt(), (24 * density).toInt(), (24 * density).toInt(), 0)
-            addView(
-                progressIndicator,
-                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT),
-            )
-        }
+        val progressBinding = SettingsDialogProgressBinding.inflate(layoutInflater)
         val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.backup_import_running)
-            .setView(container)
+            .setView(progressBinding.root)
             .setCancelable(false)
             .create()
+        val dialogLifecycle = viewLifecycleOwner.lifecycle
+        val destroyObserver = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                dialog.dismiss()
+            }
+        }
+        dialogLifecycle.addObserver(destroyObserver)
+        dialog.setOnDismissListener { dialogLifecycle.removeObserver(destroyObserver) }
         dialog.show()
         val appContext = requireContext().applicationContext
         val started = BackupImportPipeline.start(appContext, data, createSafety) { message ->
@@ -633,7 +676,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
         }
         if (!started) {
             dialog.dismiss()
-            Toast.makeText(requireContext(), R.string.backup_import_already_running, Toast.LENGTH_SHORT).show()
+            toast(requireContext(), R.string.backup_import_already_running, Toast.LENGTH_SHORT)
         }
     }
 
@@ -646,6 +689,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
     }
 
     companion object {
+        private const val AUTO_BACKUP_TIME_PICKER_TAG = "autoBackupTimePicker"
         private const val ARG_PAGE = "settingsPage"
         private const val ARG_SEARCH_QUERY = "settingsSearchQuery"
         private const val STATE_EXPORT_SETTINGS = "settingsExportIncludeSettings"

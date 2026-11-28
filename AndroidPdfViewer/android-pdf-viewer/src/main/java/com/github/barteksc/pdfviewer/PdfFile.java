@@ -21,8 +21,8 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.Log;
-import android.util.SparseBooleanArray;
 
 import com.github.barteksc.pdfviewer.exception.PageRenderingException;
 import com.github.barteksc.pdfviewer.model.CropBounds;
@@ -51,7 +51,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.ReentrantLock;
 
-class PdfFile {
+class PdfFile implements ViewportMath.Layout {
 
     private static final String TAG = PdfFile.class.getSimpleName();
     private static final Object lock = new Object();
@@ -77,17 +77,23 @@ class PdfFile {
     /** Scaled page sizes */
     private List<SizeF> pageSizes = new ArrayList<>();
     /** Opened pages with indicator whether opening was successful */
-    private SparseBooleanArray openedPages = new SparseBooleanArray();
+    private Map<Integer, Boolean> openedPages = new HashMap<>();
     /** Pages opened only to back a pinned text page. */
-    private SparseBooleanArray textOpenedPages = new SparseBooleanArray();
+    private Map<Integer, Boolean> textOpenedPages = new HashMap<>();
     private final LinkedHashSet<Integer> renderPageOrder = new LinkedHashSet<>();
     private static final int MAX_OPEN_RENDER_PAGES = 12;
     private volatile int pinnedRenderPage = -1;
     private final Map<Integer, List<PdfDocument.HighlightAnnotation>> highlightAnnotationCache = new ConcurrentHashMap<>();
+    private final Map<Integer, List<PdfDocument.PageNote>> pageNoteCache = new ConcurrentHashMap<>();
+    private final Object pageNoteCacheLock = new Object();
+    private long pageNoteGeneration;
     private final Map<Integer, float[]> formFieldRectCache = new ConcurrentHashMap<>();
+    private final Map<Integer, float[]> imageRegionCache = new ConcurrentHashMap<>();
     private final Map<Integer, Map<String, List<PdfDocument.HighlightAnnotation>>> highlightGroupCache =
             new ConcurrentHashMap<>();
+    int debugHighlightGroupCacheMisses;
     /** Page with maximum width */
+    private Size layoutViewSize = new Size(0, 0);
     private Size originalMaxWidthPageSize = new Size(0, 0);
     /** Page with maximum height */
     private Size originalMaxHeightPageSize = new Size(0, 0);
@@ -229,7 +235,7 @@ class PdfFile {
         return new PageGeometry(0, 0, fullSize.getWidth(), fullSize.getHeight(), 0);
     }
 
-    private void userToFrameTopDown(PageGeometry g, float ux, float uy, float[] out) {
+    static void userToFrameTopDown(PageGeometry g, float ux, float uy, float[] out) {
         float frameX;
         float frameY;
         switch (g.rotation) {
@@ -254,7 +260,7 @@ class PdfFile {
         out[1] = g.frameHeight() - frameY;
     }
 
-    private void frameTopDownToUser(PageGeometry g, float frameX, float frameYFromTop, float[] out) {
+    static void frameTopDownToUser(PageGeometry g, float frameX, float frameYFromTop, float[] out) {
         float frameY = g.frameHeight() - frameYFromTop;
         switch (g.rotation) {
             case 1:
@@ -314,6 +320,7 @@ class PdfFile {
      * @param viewSize new size of changed view
      */
     public void recalculatePageSizes(Size viewSize) {
+        layoutViewSize = viewSize;
         pageSizes.clear();
         Size layoutSize = pagesPerRow == 2
                 ? new Size(Math.max(1, (viewSize.getWidth() - spacingPx) / 2), viewSize.getHeight())
@@ -333,6 +340,11 @@ class PdfFile {
         prepareRows();
         prepareDocLen();
         prepareRowOffsets();
+    }
+
+    boolean needsLayoutFor(int width, int height) {
+        return width > 0 && height > 0
+                && (width != layoutViewSize.getWidth() || height != layoutViewSize.getHeight());
     }
 
     public int getPagesCount() {
@@ -639,9 +651,9 @@ class PdfFile {
             if (disposed || pdfDocument == null) {
                 return false;
             }
-            if (openedPages.indexOfKey(docPage) >= 0) {
-                if (openedPages.get(docPage, false)) {
-                    textOpenedPages.delete(docPage);
+            if (openedPages.containsKey(docPage)) {
+                if (Boolean.TRUE.equals(openedPages.get(docPage))) {
+                    textOpenedPages.remove(docPage);
                     renderPageOrder.remove(docPage);
                     renderPageOrder.add(docPage);
                     capturePageGeometry(pageIndex, docPage);
@@ -650,7 +662,7 @@ class PdfFile {
             }
             try {
                 warnIfMainThreadFill("openPage");
-                pdfiumCore.openPage(pdfDocument, docPage);
+                openNativePage(pageIndex, docPage);
                 openedPages.put(docPage, true);
                 renderPageOrder.add(docPage);
                 capturePageGeometry(pageIndex, docPage);
@@ -663,9 +675,30 @@ class PdfFile {
         }
     }
 
+    private void openNativePage(int pageIndex, int docPage) {
+        ReplayMeasurement.Session replayMeasurement = null;
+        if (PDFView.isDebugStateEnabled() && Looper.getMainLooper().isCurrentThread()) {
+            replayMeasurement = ReplayMeasurement.activeSession();
+        }
+        if (replayMeasurement == null) {
+            pdfiumCore.openPage(pdfDocument, docPage);
+            return;
+        }
+        long nativeOpenStartNanos = SystemClock.elapsedRealtimeNanos();
+        try {
+            pdfiumCore.openPage(pdfDocument, docPage);
+            replayMeasurement.recordNativeOpen(
+                    pageIndex, docPage, SystemClock.elapsedRealtimeNanos() - nativeOpenStartNanos, true);
+        } catch (RuntimeException | Error throwable) {
+            replayMeasurement.recordNativeOpen(
+                    pageIndex, docPage, SystemClock.elapsedRealtimeNanos() - nativeOpenStartNanos, false);
+            throw throwable;
+        }
+    }
+
     public boolean pageHasError(int pageIndex) {
         int docPage = documentPage(pageIndex);
-        return !openedPages.get(docPage, false);
+        return !Boolean.TRUE.equals(openedPages.get(docPage));
     }
 
     public void ensureTextPage(int pageIndex) {
@@ -678,7 +711,7 @@ class PdfFile {
             return;
         }
         synchronized (lock) {
-            if (openedPages.indexOfKey(docPage) < 0) {
+            if (!openedPages.containsKey(docPage)) {
                 try {
                     pdfiumCore.openPage(pdfDocument, docPage);
                     openedPages.put(docPage, true);
@@ -687,7 +720,7 @@ class PdfFile {
                     openedPages.put(docPage, false);
                     return;
                 }
-            } else if (!openedPages.get(docPage, false)) {
+            } else if (!Boolean.TRUE.equals(openedPages.get(docPage))) {
                 return;
             }
             capturePageGeometry(pageIndex, docPage);
@@ -711,7 +744,7 @@ class PdfFile {
             if (disposed || pdfDocument == null) {
                 return;
             }
-            if (openedPages.indexOfKey(docPage) < 0) {
+            if (!openedPages.containsKey(docPage)) {
                 try {
                     pdfiumCore.openPage(pdfDocument, docPage);
                     openedPages.put(docPage, true);
@@ -719,7 +752,7 @@ class PdfFile {
                     openedPages.put(docPage, false);
                     return;
                 }
-            } else if (!openedPages.get(docPage, false)) {
+            } else if (!Boolean.TRUE.equals(openedPages.get(docPage))) {
                 return;
             }
             capturePageGeometry(pageIndex, docPage);
@@ -751,19 +784,21 @@ class PdfFile {
     }
 
     private void closeTextOwnedPages() {
-        for (int i = textOpenedPages.size() - 1; i >= 0; i--) {
-            closeTextOwnedPage(textOpenedPages.keyAt(i));
+        List<Integer> docPages = new ArrayList<>(textOpenedPages.keySet());
+        Collections.sort(docPages, Collections.reverseOrder());
+        for (int docPage : docPages) {
+            closeTextOwnedPage(docPage);
         }
     }
 
     private void closeTextOwnedPage(int docPage) {
-        if (!textOpenedPages.get(docPage, false)) {
+        if (!Boolean.TRUE.equals(textOpenedPages.get(docPage))) {
             return;
         }
         pdfiumCore.closePage(pdfDocument, docPage);
-        openedPages.delete(docPage);
+        openedPages.remove(docPage);
         renderPageOrder.remove(docPage);
-        textOpenedPages.delete(docPage);
+        textOpenedPages.remove(docPage);
     }
 
     private void evictOverCap() {
@@ -773,11 +808,11 @@ class PdfFile {
         Iterator<Integer> order = renderPageOrder.iterator();
         while (order.hasNext() && renderPageOrder.size() > MAX_OPEN_RENDER_PAGES) {
             int docPage = order.next();
-            if (docPage == pinnedRenderPage || textOpenedPages.get(docPage, false) || hasOpenTextPage(docPage)) {
+            if (docPage == pinnedRenderPage || Boolean.TRUE.equals(textOpenedPages.get(docPage)) || hasOpenTextPage(docPage)) {
                 continue;
             }
             pdfiumCore.closePage(pdfDocument, docPage);
-            openedPages.delete(docPage);
+            openedPages.remove(docPage);
             order.remove();
         }
     }
@@ -795,13 +830,32 @@ class PdfFile {
             if (disposed || pdfDocument == null) {
                 return;
             }
-            if (!openedPages.get(docPage, false) || docPage == pinnedRenderPage
-                    || textOpenedPages.get(docPage, false) || hasOpenTextPage(docPage)) {
+            if (!Boolean.TRUE.equals(openedPages.get(docPage)) || docPage == pinnedRenderPage
+                    || Boolean.TRUE.equals(textOpenedPages.get(docPage)) || hasOpenTextPage(docPage)) {
                 return;
             }
             pdfiumCore.closePage(pdfDocument, docPage);
-            openedPages.delete(docPage);
+            openedPages.remove(docPage);
             renderPageOrder.remove(docPage);
+        }
+    }
+
+    int[] debugPageStats() {
+        synchronized (lock) {
+            int open = 0;
+            for (boolean opened : openedPages.values()) {
+                if (opened) {
+                    open++;
+                }
+            }
+            return new int[]{
+                    open,
+                    openedPages.size(),
+                    renderPageOrder.size(),
+                    textOpenedPages.size(),
+                    pinnedRenderPage,
+                    MAX_OPEN_RENDER_PAGES
+            };
         }
     }
 
@@ -892,13 +946,18 @@ class PdfFile {
     }
 
     public PointF documentToPdf(int pageIndex, float zoom, float docX, float docY) {
+        float[] user = documentToPdfValues(pageIndex, zoom, docX, docY);
+        return new PointF(user[0], user[1]);
+    }
+
+    float[] documentToPdfValues(int pageIndex, float zoom, float docX, float docY) {
         PageGeometry geometry = getPageGeometry(pageIndex);
         SizeF renderedSize = getScaledPageSize(pageIndex, zoom);
         float frameWidth = geometry.frameWidth();
         float frameHeight = geometry.frameHeight();
         if (frameWidth <= 0 || frameHeight <= 0
                 || renderedSize.getWidth() <= 0 || renderedSize.getHeight() <= 0) {
-            return new PointF(0, 0);
+            return new float[]{0, 0};
         }
 
         float pageOriginX = isVertical ? getSecondaryPageOffset(pageIndex, zoom) : getPageOffset(pageIndex, zoom);
@@ -916,7 +975,7 @@ class PdfFile {
         float frameYFromTop = cropTop + localY * cropHeight / renderedSize.getHeight();
         float[] user = new float[2];
         frameTopDownToUser(geometry, frameX, frameYFromTop, user);
-        return new PointF(user[0], user[1]);
+        return user;
     }
 
     public RectF pdfRectToDocument(int pageIndex, float zoom, float left, float bottom, float right, float top) {
@@ -935,6 +994,13 @@ class PdfFile {
 
     public RectF frameRectToDocument(int pageIndex, float zoom, float frameLeft, float frameTop,
                                      float frameRight, float frameBottom, boolean clipToPage) {
+        float[] rect = frameRectToDocumentValues(pageIndex, zoom, frameLeft, frameTop,
+                frameRight, frameBottom, clipToPage);
+        return rect == null ? null : new RectF(rect[0], rect[1], rect[2], rect[3]);
+    }
+
+    float[] frameRectToDocumentValues(int pageIndex, float zoom, float frameLeft, float frameTop,
+                                      float frameRight, float frameBottom, boolean clipToPage) {
         PageGeometry geometry = getPageGeometry(pageIndex);
         SizeF renderedSize = getScaledPageSize(pageIndex, zoom);
         float frameWidth = geometry.frameWidth();
@@ -955,17 +1021,38 @@ class PdfFile {
 
         float scaleX = renderedSize.getWidth() / cropWidth;
         float scaleY = renderedSize.getHeight() / cropHeight;
-        RectF rect = new RectF(
-                pageOriginX + (frameLeft - cropLeft) * scaleX,
-                pageOriginY + (frameTop - cropTop) * scaleY,
-                pageOriginX + (frameRight - cropLeft) * scaleX,
-                pageOriginY + (frameBottom - cropTop) * scaleY
-        );
-        rect.sort();
+        float left = pageOriginX + (frameLeft - cropLeft) * scaleX;
+        float top = pageOriginY + (frameTop - cropTop) * scaleY;
+        float right = pageOriginX + (frameRight - cropLeft) * scaleX;
+        float bottom = pageOriginY + (frameBottom - cropTop) * scaleY;
+        if (left > right) {
+            float swap = left;
+            left = right;
+            right = swap;
+        }
+        if (top > bottom) {
+            float swap = top;
+            top = bottom;
+            bottom = swap;
+        }
+        float[] rect = new float[]{left, top, right, bottom};
         if (!clipToPage) {
             return rect;
         }
-        return clipToPageBounds(rect, pageOriginX, pageOriginY, renderedSize.getWidth(), renderedSize.getHeight());
+        return clipToPageBoundsValues(rect[0], rect[1], rect[2], rect[3],
+                pageOriginX, pageOriginY, renderedSize.getWidth(), renderedSize.getHeight());
+    }
+
+    public boolean pdfPointToDocument(int pageIndex, float zoom, float x, float y, float[] out) {
+        float[] frame = new float[2];
+        userToFrameTopDown(getPageGeometry(pageIndex), x, y, frame);
+        float[] rect = frameRectToDocumentValues(pageIndex, zoom, frame[0], frame[1], frame[0], frame[1], false);
+        if (rect == null) {
+            return false;
+        }
+        out[0] = rect[0];
+        out[1] = rect[1];
+        return true;
     }
 
     public SizeF getPageFrameSize(int pageIndex) {
@@ -1031,20 +1118,30 @@ class PdfFile {
     }
 
     private RectF clipToPageBounds(RectF rect, float pageOriginX, float pageOriginY, float width, float height) {
-        float right = pageOriginX + width;
-        float bottom = pageOriginY + height;
-        if (rect.right <= pageOriginX
-                || rect.left >= right
-                || rect.bottom <= pageOriginY
-                || rect.top >= bottom) {
+        float[] clipped = clipToPageBoundsValues(rect.left, rect.top, rect.right, rect.bottom,
+                pageOriginX, pageOriginY, width, height);
+        if (clipped == null) {
             return null;
         }
-
-        rect.left = Math.max(rect.left, pageOriginX);
-        rect.top = Math.max(rect.top, pageOriginY);
-        rect.right = Math.min(rect.right, right);
-        rect.bottom = Math.min(rect.bottom, bottom);
+        rect.left = clipped[0];
+        rect.top = clipped[1];
+        rect.right = clipped[2];
+        rect.bottom = clipped[3];
         return rect;
+    }
+
+    static float[] clipToPageBoundsValues(float left, float top, float right, float bottom,
+                                          float pageOriginX, float pageOriginY, float width, float height) {
+        float pageRight = pageOriginX + width;
+        float pageBottom = pageOriginY + height;
+        if (right <= pageOriginX
+                || left >= pageRight
+                || bottom <= pageOriginY
+                || top >= pageBottom) {
+            return null;
+        }
+        return new float[]{Math.max(left, pageOriginX), Math.max(top, pageOriginY),
+                Math.min(right, pageRight), Math.min(bottom, pageBottom)};
     }
 
     public void renderPageBitmap(Bitmap bitmap, int pageIndex, Rect bounds, boolean annotationRendering) {
@@ -1121,28 +1218,29 @@ class PdfFile {
     }
 
     private Rect mapCropRenderBoundsToFullPage(int pageIndex, int startX, int startY, int width, int height) {
-        Rect original = new Rect(startX, startY, startX + width, startY + height);
-        if (!cropMarginsEnabled || width <= 0 || height <= 0) {
-            return original;
+        CropBounds crop = CropBounds.fullPage();
+        if (cropMarginsEnabled && width > 0 && height > 0) {
+            int docPage = documentPage(pageIndex);
+            if (docPage >= 0) {
+                crop = cropMargins.forDocumentPage(docPage);
+            }
         }
+        int[] bounds = mapCropRenderBoundsToFullPageValues(crop, startX, startY, width, height);
+        return new Rect(bounds[0], bounds[1], bounds[2], bounds[3]);
+    }
 
-        int docPage = documentPage(pageIndex);
-        if (docPage < 0) {
-            return original;
+    static int[] mapCropRenderBoundsToFullPageValues(CropBounds crop, int startX, int startY,
+                                                     int width, int height) {
+        if (width <= 0 || height <= 0 || crop.isFullPage()) {
+            return new int[]{startX, startY, startX + width, startY + height};
         }
-
-        CropBounds crop = cropMargins.forDocumentPage(docPage);
-        if (crop.isFullPage()) {
-            return original;
-        }
-
         float fullWidth = width / crop.getWidth();
         float fullHeight = height / crop.getHeight();
         int fullStartX = Math.round(startX - crop.getLeft() * fullWidth);
         int fullStartY = Math.round(startY - crop.getTop() * fullHeight);
         int fullDrawWidth = Math.round(fullWidth);
         int fullDrawHeight = Math.round(fullHeight);
-        return new Rect(fullStartX, fullStartY, fullStartX + fullDrawWidth, fullStartY + fullDrawHeight);
+        return new int[]{fullStartX, fullStartY, fullStartX + fullDrawWidth, fullStartY + fullDrawHeight};
     }
 
     public PdfDocument.Meta getMetaData() {
@@ -1189,23 +1287,25 @@ class PdfFile {
     }
 
     public String getPageRawText(int pageIndex) {
-        if (disposed || pdfDocument == null) {
-            return "";
-        }
         warnIfMainThreadFill("getPageRawText");
         int docPage = documentPage(pageIndex);
         if (docPage < 0) {
             return "";
         }
-        try {
-            openPage(pageIndex);
-        } catch (PageRenderingException e) {
-            return "";
-        }
-        try {
-            return pdfiumCore.getPageRawText(pdfDocument, docPage);
-        } catch (PageTextTooLargeException e) {
-            return "";
+        synchronized (lock) {
+            if (disposed || pdfDocument == null) {
+                return "";
+            }
+            try {
+                openPage(pageIndex);
+            } catch (PageRenderingException e) {
+                return "";
+            }
+            try {
+                return pdfiumCore.getPageRawText(pdfDocument, docPage);
+            } catch (PageTextTooLargeException e) {
+                return "";
+            }
         }
     }
 
@@ -1215,6 +1315,24 @@ class PdfFile {
             pagesText.put(pageIndex, getPageText(pageIndex));
         }
         return pagesText;
+    }
+
+    public Rect[][] getPageTextBounds(int pageIndex, int[] starts, int[] counts) {
+        int docPage = documentPage(pageIndex);
+        if (docPage < 0) {
+            return PdfiumCore.emptyTextBounds(starts.length);
+        }
+        synchronized (lock) {
+            if (disposed || pdfDocument == null) {
+                return PdfiumCore.emptyTextBounds(starts.length);
+            }
+            try {
+                openPage(pageIndex);
+            } catch (PageRenderingException e) {
+                return PdfiumCore.emptyTextBounds(starts.length);
+            }
+            return pdfiumCore.getPageTextBounds(pdfDocument, docPage, starts, counts);
+        }
     }
 
     public Rect[] createHighlightText(int pageIndex, int start, int end, boolean padding) {
@@ -1242,7 +1360,14 @@ class PdfFile {
 
     public boolean createHighlightAnnotation(int pageIndex, List<RectF> pdfRects,
                                               int color, String contents, String groupKey,
-                                              String creationDate) {
+                                              String creationDate, String author) {
+        return createHighlightAnnotation(pageIndex, pdfRects, color, false, contents, groupKey, creationDate,
+                author);
+    }
+
+    public boolean createHighlightAnnotation(int pageIndex, List<RectF> pdfRects,
+                                              int color, boolean underline, String contents, String groupKey,
+                                              String creationDate, String author) {
         if (disposed || pdfDocument == null) {
             return false;
         }
@@ -1257,8 +1382,8 @@ class PdfFile {
             } catch (PageRenderingException e) {
                 return false;
             }
-            return pdfiumCore.createHighlightAnnotation(pdfDocument, docPage, pdfRects, color,
-                    contents, groupKey, creationDate);
+            return pdfiumCore.createHighlightAnnotation(pdfDocument, docPage, pdfRects, color, underline,
+                    contents, groupKey, creationDate, author);
         } finally {
             renderGate.unlock();
         }
@@ -1344,42 +1469,119 @@ class PdfFile {
         return snapshot;
     }
 
-    void prewarmPageCaches(int pageIndex) {
-        try {
-            getFormFieldRects(pageIndex);
-            getHighlightAnnotations(pageIndex);
-        } catch (Throwable ignored) {
+    public List<PdfDocument.PageNote> getPageNotes(int pageIndex) {
+        List<PdfDocument.PageNote> cached = pageNoteCache.get(pageIndex);
+        if (cached != null) {
+            return cached;
         }
-    }
-
-    void refillPageCaches(int pageIndex) {
-        if (disposed || pdfDocument == null) {
-            return;
-        }
+        warnIfMainThreadFill("getPageNotes");
+        long generation = currentPageNoteGeneration();
         int docPage = documentPage(pageIndex);
         if (docPage < 0) {
-            return;
+            return new ArrayList<>();
         }
         try {
             openPage(pageIndex);
         } catch (PageRenderingException e) {
-            return;
+            return new ArrayList<>();
+        }
+        List<PdfDocument.PageNote> notes;
+        synchronized (lock) {
+            if (disposed || pdfDocument == null) {
+                return new ArrayList<>();
+            }
+            notes = pdfiumCore.getPageNotes(pdfDocument, docPage);
+        }
+        List<PdfDocument.PageNote> snapshot = notes == null
+                ? Collections.<PdfDocument.PageNote>emptyList()
+                : Collections.unmodifiableList(notes);
+        publishPageNotes(pageIndex, generation, snapshot);
+        return snapshot;
+    }
+
+    private long currentPageNoteGeneration() {
+        synchronized (pageNoteCacheLock) {
+            return pageNoteGeneration;
+        }
+    }
+
+    private void publishPageNotes(int pageIndex, long generation, List<PdfDocument.PageNote> snapshot) {
+        synchronized (pageNoteCacheLock) {
+            if (generation == pageNoteGeneration) {
+                pageNoteCache.put(pageIndex, snapshot);
+            }
+        }
+    }
+
+    private void clearPageNotes(int pageIndex) {
+        synchronized (pageNoteCacheLock) {
+            pageNoteGeneration++;
+            pageNoteCache.remove(pageIndex);
+        }
+    }
+
+    private void clearPageNotes() {
+        synchronized (pageNoteCacheLock) {
+            pageNoteGeneration++;
+            pageNoteCache.clear();
+        }
+    }
+
+    public List<PdfDocument.PageNote> peekPageNotes(int pageIndex) {
+        return pageNoteCache.get(pageIndex);
+    }
+
+    void prewarmPageCaches(int pageIndex) {
+        try {
+            getFormFieldRects(pageIndex);
+            getHighlightAnnotations(pageIndex);
+            getPageNotes(pageIndex);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    void prewarmImageRegions(int pageIndex) {
+        try {
+            getImageRegions(pageIndex);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    boolean refillPageCaches(int pageIndex) {
+        if (disposed || pdfDocument == null) {
+            return false;
+        }
+        long generation = currentPageNoteGeneration();
+        int docPage = documentPage(pageIndex);
+        if (docPage < 0) {
+            return false;
+        }
+        try {
+            openPage(pageIndex);
+        } catch (PageRenderingException e) {
+            return false;
         }
         List<PdfDocument.HighlightAnnotation> annotations;
+        List<PdfDocument.PageNote> notes;
         float[] rects;
         synchronized (lock) {
             if (disposed || pdfDocument == null) {
-                return;
+                return false;
             }
             annotations = pdfiumCore.getHighlightAnnotations(pdfDocument, docPage);
+            notes = pdfiumCore.getPageNotes(pdfDocument, docPage);
             rects = pdfiumCore.getFormFieldRects(pdfDocument, docPage);
         }
+        publishPageNotes(pageIndex, generation, notes == null
+                ? Collections.<PdfDocument.PageNote>emptyList()
+                : Collections.unmodifiableList(notes));
         List<PdfDocument.HighlightAnnotation> snapshot = annotations == null
                 ? Collections.<PdfDocument.HighlightAnnotation>emptyList()
                 : Collections.unmodifiableList(annotations);
         highlightGroupCache.remove(pageIndex);
         highlightAnnotationCache.put(pageIndex, snapshot);
         formFieldRectCache.put(pageIndex, rects);
+        return true;
     }
 
     public List<PdfDocument.HighlightAnnotation> peekHighlightAnnotations(int pageIndex) {
@@ -1392,6 +1594,9 @@ class PdfFile {
         if (cached != null) {
             return cached;
         }
+        if (PDFView.isDebugStateEnabled()) {
+            debugHighlightGroupCacheMisses++;
+        }
         Map<String, List<PdfDocument.HighlightAnnotation>> groups = new LinkedHashMap<>();
         for (PdfDocument.HighlightAnnotation annotation : annotations) {
             if (annotation.getBounds() == null || annotation.isSearchResult()) {
@@ -1400,7 +1605,8 @@ class PdfFile {
             String groupKey = annotation.getGroupKey();
             String key = groupKey == null || groupKey.isEmpty()
                     ? "i" + annotation.getAnnotationIndex()
-                    : "g" + groupKey + "#" + annotation.getColor() + "#" + annotation.isAppOwned();
+                    : "g" + groupKey + "#" + annotation.getColor() + "#" + annotation.isAppOwned()
+                    + "#" + annotation.isUnderline();
             List<PdfDocument.HighlightAnnotation> members = groups.get(key);
             if (members == null) {
                 members = new ArrayList<>();
@@ -1414,6 +1620,40 @@ class PdfFile {
 
     public float[] peekFormFieldRects(int pageIndex) {
         return formFieldRectCache.get(pageIndex);
+    }
+
+    float[] peekImageRegions(int pageIndex) {
+        return imageRegionCache.get(pageIndex);
+    }
+
+    float[] getImageRegions(int pageIndex) {
+        float[] cached = imageRegionCache.get(pageIndex);
+        if (cached != null) {
+            return cached;
+        }
+        warnIfMainThreadFill("getImageRegions");
+        int docPage = documentPage(pageIndex);
+        float[] none = new float[0];
+        if (docPage < 0) {
+            imageRegionCache.put(pageIndex, none);
+            return none;
+        }
+        try {
+            openPage(pageIndex);
+        } catch (PageRenderingException e) {
+            imageRegionCache.put(pageIndex, none);
+            return none;
+        }
+        float[] values;
+        synchronized (lock) {
+            if (disposed || pdfDocument == null) {
+                return new float[0];
+            }
+            values = pdfiumCore.getPageImageRegions(pdfDocument, docPage);
+        }
+        float[] regions = NightModeImageRegions.fromNative(getPageGeometry(pageIndex), values);
+        imageRegionCache.put(pageIndex, regions);
+        return regions;
     }
 
     static void setDebugChecksEnabled(boolean enabled) {
@@ -1468,15 +1708,21 @@ class PdfFile {
     public void invalidateHighlightAnnotationCache(int pageIndex) {
         highlightGroupCache.remove(pageIndex);
         highlightAnnotationCache.remove(pageIndex);
+        clearPageNotes(pageIndex);
     }
 
     public void invalidateHighlightAnnotationCache() {
         highlightGroupCache.clear();
         highlightAnnotationCache.clear();
+        clearPageNotes();
     }
 
     public void invalidateFormFieldRectCache(int pageIndex) {
         formFieldRectCache.remove(pageIndex);
+    }
+
+    void invalidateImageRegionCache(int pageIndex) {
+        imageRegionCache.remove(pageIndex);
     }
 
     public boolean setHighlightAnnotationColor(int pageIndex, int annotationIndex,
@@ -1522,6 +1768,136 @@ class PdfFile {
         } finally {
             renderGate.unlock();
         }
+    }
+
+    public boolean setHighlightAnnotationStyle(int pageIndex, String groupKey, boolean underline) {
+        if (disposed || pdfDocument == null) {
+            return false;
+        }
+        int docPage = documentPage(pageIndex);
+        if (docPage < 0) {
+            return false;
+        }
+        fenceRenders();
+        try {
+            try {
+                openPage(pageIndex);
+            } catch (PageRenderingException e) {
+                return false;
+            }
+            boolean updated = pdfiumCore.setHighlightAnnotationStyle(pdfDocument, docPage, groupKey, underline);
+            if (updated) {
+                invalidateHighlightAnnotationCache(pageIndex);
+            }
+            return updated;
+        } finally {
+            renderGate.unlock();
+        }
+    }
+
+    private interface NoteWrite {
+        boolean apply(int docPage);
+    }
+
+    private interface DocumentSave {
+        boolean to(ParcelFileDescriptor fd) throws IOException;
+    }
+
+    private static final class HiddenNote {
+        final int pageIndex;
+        final int annotationIndex;
+        final String groupKey;
+
+        HiddenNote(int pageIndex, int annotationIndex, String groupKey) {
+            this.pageIndex = pageIndex;
+            this.annotationIndex = annotationIndex;
+            this.groupKey = groupKey;
+        }
+
+        boolean is(int page, int index, String group) {
+            if (page != pageIndex) {
+                return false;
+            }
+            boolean grouped = groupKey != null && !groupKey.isEmpty();
+            return grouped ? groupKey.equals(group) : index == annotationIndex;
+        }
+    }
+
+    private HiddenNote hiddenNote;
+
+    private boolean writeNote(int pageIndex, NoteWrite write) {
+        if (disposed || pdfDocument == null) {
+            return false;
+        }
+        int docPage = documentPage(pageIndex);
+        if (docPage < 0) {
+            return false;
+        }
+        fenceRenders();
+        try {
+            try {
+                openPage(pageIndex);
+            } catch (PageRenderingException e) {
+                return false;
+            }
+            return write.apply(docPage);
+        } finally {
+            clearPageNotes(pageIndex);
+            renderGate.unlock();
+        }
+    }
+
+    public boolean createNoteAnnotation(int pageIndex, RectF pdfRect, int color, String text,
+                                        String groupKey, String creationDate) {
+        if (pdfRect == null || pdfRect.width() <= 0) {
+            return false;
+        }
+        return writeNote(pageIndex, docPage -> pdfiumCore.createNoteAnnotation(pdfDocument, docPage, pdfRect,
+                color, text, groupKey, creationDate));
+    }
+
+    public boolean setNoteAnnotationRect(int pageIndex, int annotationIndex, String groupKey, RectF pdfRect) {
+        if (pdfRect == null || pdfRect.width() <= 0) {
+            return false;
+        }
+        return writeNote(pageIndex, docPage -> pdfiumCore.setNoteAnnotationRect(pdfDocument, docPage,
+                annotationIndex, groupKey, pdfRect));
+    }
+
+    public boolean setNoteAnnotationHidden(int pageIndex, int annotationIndex, String groupKey, boolean hidden) {
+        return writeNote(pageIndex, docPage -> {
+            boolean changed = pdfiumCore.setNoteAnnotationHidden(pdfDocument, docPage, annotationIndex, groupKey,
+                    hidden);
+            if (changed) {
+                hiddenNote = hidden ? new HiddenNote(pageIndex, annotationIndex, groupKey) : null;
+            }
+            return changed;
+        });
+    }
+
+    private boolean setHidden(HiddenNote note, boolean hidden) {
+        return setNoteAnnotationHidden(note.pageIndex, note.annotationIndex, note.groupKey, hidden);
+    }
+
+    public boolean setNoteAnnotationColor(int pageIndex, int annotationIndex, String groupKey, int color) {
+        return writeNote(pageIndex, docPage -> pdfiumCore.setNoteAnnotationColor(pdfDocument, docPage,
+                annotationIndex, groupKey, color));
+    }
+
+    public boolean setNoteAnnotationText(int pageIndex, int annotationIndex, String groupKey, String text,
+                                         String modifiedDate) {
+        return writeNote(pageIndex, docPage -> pdfiumCore.setNoteAnnotationText(pdfDocument, docPage,
+                annotationIndex, groupKey, text, modifiedDate));
+    }
+
+    public boolean removeNoteAnnotation(int pageIndex, int annotationIndex, String groupKey) {
+        return writeNote(pageIndex, docPage -> {
+            boolean removed = pdfiumCore.removeNoteAnnotation(pdfDocument, docPage, annotationIndex, groupKey);
+            if (removed && hiddenNote != null && hiddenNote.is(pageIndex, annotationIndex, groupKey)) {
+                hiddenNote = null;
+            }
+            return removed;
+        });
     }
 
     public boolean removeHighlightAnnotation(int pageIndex, int annotationIndex, String groupKey) {
@@ -1588,6 +1964,23 @@ class PdfFile {
         return pdfiumCore.getFormFieldAtPoint(pdfDocument, docPage, pdfX, pdfY, tolerance);
     }
 
+    public PdfDocument.FormField getFormFieldByIndex(int pageIndex, int annotationIndex) {
+        if (disposed || pdfDocument == null) {
+            return null;
+        }
+        warnIfMainThreadFill("getFormFieldByIndex");
+        int docPage = documentPage(pageIndex);
+        if (docPage < 0) {
+            return null;
+        }
+        try {
+            openPage(pageIndex);
+        } catch (PageRenderingException e) {
+            return null;
+        }
+        return pdfiumCore.getFormFieldByIndex(pdfDocument, docPage, annotationIndex);
+    }
+
     public boolean setFormFieldText(int pageIndex, int annotationIndex, String text) {
         if (disposed || pdfDocument == null) {
             return false;
@@ -1631,42 +2024,40 @@ class PdfFile {
     }
 
     public boolean saveAsCopy(File outputFile) throws IOException {
-        if (disposed || pdfDocument == null || outputFile == null) {
-            return false;
-        }
-        ParcelFileDescriptor fd = ParcelFileDescriptor.open(outputFile,
-                ParcelFileDescriptor.MODE_CREATE
-                        | ParcelFileDescriptor.MODE_TRUNCATE
-                        | ParcelFileDescriptor.MODE_WRITE_ONLY);
-        fenceRenders();
-        try {
-            return pdfiumCore.saveAsCopy(pdfDocument, fd);
-        } finally {
-            try {
-                fd.close();
-            } finally {
-                renderGate.unlock();
-            }
-        }
+        return save(outputFile, fd -> pdfiumCore.saveAsCopy(pdfDocument, fd));
     }
 
     public boolean saveDecryptedCopy(File outputFile) throws IOException {
+        return save(outputFile, fd -> pdfiumCore.saveDecryptedCopy(pdfDocument, fd));
+    }
+
+    private boolean save(File outputFile, DocumentSave save) throws IOException {
         if (disposed || pdfDocument == null || outputFile == null) {
             return false;
         }
-        ParcelFileDescriptor fd = ParcelFileDescriptor.open(outputFile,
-                ParcelFileDescriptor.MODE_CREATE
-                        | ParcelFileDescriptor.MODE_TRUNCATE
-                        | ParcelFileDescriptor.MODE_WRITE_ONLY);
         fenceRenders();
         try {
-            return pdfiumCore.saveDecryptedCopy(pdfDocument, fd);
-        } finally {
-            try {
-                fd.close();
-            } finally {
-                renderGate.unlock();
+            HiddenNote hidden = hiddenNote;
+            if (hidden != null && !setHidden(hidden, false)) {
+                return false;
             }
+            try {
+                ParcelFileDescriptor fd = ParcelFileDescriptor.open(outputFile,
+                        ParcelFileDescriptor.MODE_CREATE
+                                | ParcelFileDescriptor.MODE_TRUNCATE
+                                | ParcelFileDescriptor.MODE_WRITE_ONLY);
+                try {
+                    return save.to(fd);
+                } finally {
+                    fd.close();
+                }
+            } finally {
+                if (hidden != null) {
+                    setHidden(hidden, true);
+                }
+            }
+        } finally {
+            renderGate.unlock();
         }
     }
 
@@ -1705,22 +2096,33 @@ class PdfFile {
     }
 
     private RectF clipToViewport(RectF rect, int startX, int startY, int width, int height) {
-        RectF sorted = new RectF(rect);
-        sorted.sort();
+        float[] clipped = clipToViewportValues(rect.left, rect.top, rect.right, rect.bottom,
+                startX, startY, width, height);
+        return clipped == null ? null : new RectF(clipped[0], clipped[1], clipped[2], clipped[3]);
+    }
+
+    static float[] clipToViewportValues(float left, float top, float right, float bottom,
+                                        int startX, int startY, int width, int height) {
+        if (left > right) {
+            float swap = left;
+            left = right;
+            right = swap;
+        }
+        if (top > bottom) {
+            float swap = top;
+            top = bottom;
+            bottom = swap;
+        }
         float viewportRight = startX + width;
         float viewportBottom = startY + height;
-        if (sorted.right <= startX
-                || sorted.left >= viewportRight
-                || sorted.bottom <= startY
-                || sorted.top >= viewportBottom) {
+        if (right <= startX
+                || left >= viewportRight
+                || bottom <= startY
+                || top >= viewportBottom) {
             return null;
         }
-
-        sorted.left = Math.max(sorted.left, startX);
-        sorted.top = Math.max(sorted.top, startY);
-        sorted.right = Math.min(sorted.right, viewportRight);
-        sorted.bottom = Math.min(sorted.bottom, viewportBottom);
-        return sorted;
+        return new float[]{Math.max(left, startX), Math.max(top, startY),
+                Math.min(right, viewportRight), Math.min(bottom, viewportBottom)};
     }
 
     public void dispose() {
@@ -1746,7 +2148,9 @@ class PdfFile {
                 pinnedRenderPage = -1;
                 highlightGroupCache.clear();
                 highlightAnnotationCache.clear();
+                clearPageNotes();
                 formFieldRectCache.clear();
+                imageRegionCache.clear();
                 pageRowIndexes = new int[0];
                 rowFirstPages.clear();
                 rowOffsets.clear();

@@ -8,6 +8,8 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.LruCache
 import android.widget.ImageView
+import com.gitlab.mudlej.MjPdfReader.BuildConfig
+import com.gitlab.mudlej.MjPdfReader.core.debug.LruCacheStats
 import com.gitlab.mudlej.MjPdfReader.data.OnlineDocumentStore
 import com.shockwave.pdfium.PdfiumCore
 import java.io.File
@@ -43,7 +45,7 @@ class CoverCache private constructor(private val context: Context) {
         return memoryCache.get(key(hash, bucketFor(widthPx)))
     }
 
-    suspend fun load(hash: String, uri: Uri, widthPx: Int): Bitmap? {
+    suspend fun load(hash: String, uri: Uri, widthPx: Int, persist: Boolean = true): Bitmap? {
         val bucket = bucketFor(widthPx)
         val cacheKey = key(hash, bucket)
         memoryCache.get(cacheKey)?.let { return it }
@@ -51,7 +53,7 @@ class CoverCache private constructor(private val context: Context) {
         val deferred = inFlightMutex.withLock {
             inFlight[cacheKey] ?: scope.async {
                 try {
-                    loadFromDiskOrRender(hash, uri, bucket, cacheKey)
+                    loadFromDiskOrRender(hash, uri, bucket, cacheKey, persist)
                 } finally {
                     inFlightMutex.withLock { inFlight.remove(cacheKey) }
                 }
@@ -60,7 +62,14 @@ class CoverCache private constructor(private val context: Context) {
         return deferred.await()
     }
 
-    fun bind(view: ImageView, hash: String, uri: Uri, widthPx: Int, scope: CoroutineScope) {
+    fun bind(
+        view: ImageView,
+        hash: String,
+        uri: Uri,
+        widthPx: Int,
+        scope: CoroutineScope,
+        persist: Boolean = true,
+    ) {
         val cacheKey = key(hash, bucketFor(widthPx))
         view.tag = cacheKey
 
@@ -72,7 +81,7 @@ class CoverCache private constructor(private val context: Context) {
 
         view.setImageBitmap(null)
         scope.launch {
-            val bitmap = load(hash, uri, widthPx) ?: return@launch
+            val bitmap = load(hash, uri, widthPx, persist) ?: return@launch
             if (view.tag == cacheKey) {
                 view.alpha = 0f
                 view.setImageBitmap(bitmap)
@@ -97,12 +106,40 @@ class CoverCache private constructor(private val context: Context) {
         }
     }
 
+    fun debugCacheStats(): LruCacheStats? {
+        if (!BuildConfig.DEBUG) {
+            return null
+        }
+        return synchronized(memoryCache) {
+            LruCacheStats(
+                entryCount = memoryCache.snapshot().size,
+                sizeKb = memoryCache.size(),
+                maxSizeKb = memoryCache.maxSize(),
+            )
+        }
+    }
+
+    suspend fun debugIdleCacheStats(): LruCacheStats? {
+        if (!BuildConfig.DEBUG) return null
+        return inFlightMutex.withLock {
+            if (inFlight.isEmpty()) debugCacheStats() else null
+        }
+    }
+
+    fun debugEvictionCount(): Int? = if (BuildConfig.DEBUG) memoryCache.evictionCount() else null
+
     fun clearAllBlocking() {
         memoryCache.evictAll()
         coverDir.listFiles()?.forEach { it.delete() }
     }
 
-    private fun loadFromDiskOrRender(hash: String, uri: Uri, bucket: Int, cacheKey: String): Bitmap? {
+    private fun loadFromDiskOrRender(
+        hash: String,
+        uri: Uri,
+        bucket: Int,
+        cacheKey: String,
+        persist: Boolean,
+    ): Bitmap? {
         val file = coverFile(hash, bucket)
         if (file.exists()) {
             BitmapFactory.decodeFile(file.absolutePath)?.let { decoded ->
@@ -112,8 +149,11 @@ class CoverCache private constructor(private val context: Context) {
             }
         }
 
-        val rendered = renderCover(uri, bucket) ?: return null
+        val rendered = renderUnlessKilledTwice(renderMarker(hash, bucket)) { renderCover(uri, bucket) } ?: return null
         memoryCache.put(cacheKey, rendered)
+        if (!persist) {
+            return rendered
+        }
         runCatching {
             coverDir.mkdirs()
             val tmp = File(coverDir, file.name + ".tmp")
@@ -146,7 +186,7 @@ class CoverCache private constructor(private val context: Context) {
                 if (pageWidth <= 0 || pageHeight <= 0) {
                     return null
                 }
-                val height = (bucket.toFloat() * pageHeight / pageWidth).toInt().coerceAtLeast(1)
+                val height = coverHeight(bucket, pageWidth, pageHeight)
                 val bitmap = Bitmap.createBitmap(bucket, height, Bitmap.Config.RGB_565)
                 pdfium.renderPageBitmap(document, bitmap, 0, 0, 0, bucket, height)
                 bitmap
@@ -159,22 +199,13 @@ class CoverCache private constructor(private val context: Context) {
     }
 
     private fun trimDisk() {
-        val files = coverDir.listFiles()?.sortedBy { it.lastModified() } ?: return
-        var total = files.sumOf { it.length() }
-        for (file in files) {
-            if (total <= MAX_DISK_BYTES) {
-                break
-            }
-            total -= file.length()
-            file.delete()
-        }
+        val files = coverDir.listFiles { file -> !file.name.endsWith(RENDER_MARKER_SUFFIX) }?.toList() ?: return
+        trimPlan(files.map { it.length() to it.lastModified() }).forEach { files[it].delete() }
     }
 
     private fun coverFile(hash: String, bucket: Int) = File(coverDir, "${key(hash, bucket)}.jpg")
 
-    private fun key(hash: String, bucket: Int) = "$hash-w$bucket"
-
-    private fun bucketFor(widthPx: Int) = BUCKETS.firstOrNull { it >= widthPx } ?: BUCKETS.last()
+    private fun renderMarker(hash: String, bucket: Int) = File(coverDir, "${key(hash, bucket)}$RENDER_MARKER_SUFFIX")
 
     companion object {
         @Volatile
@@ -184,7 +215,50 @@ class CoverCache private constructor(private val context: Context) {
         private const val JPEG_QUALITY = 80
         private const val MAX_DISK_BYTES = 64L * 1024 * 1024
         private const val CROSS_FADE_MILLIS = 150L
+        private const val RENDER_MARKER_SUFFIX = ".rendering"
+        private const val MAX_KILLED_RENDERS = 2
         private val BUCKETS = listOf(160, 320, 640)
+
+        internal fun key(hash: String, bucket: Int) = "$hash-w$bucket"
+
+        internal fun bucketFor(widthPx: Int) = BUCKETS.firstOrNull { it >= widthPx } ?: BUCKETS.last()
+
+        internal fun coverHeight(bucket: Int, pageWidth: Int, pageHeight: Int) =
+            (bucket.toFloat() * pageHeight / pageWidth).toInt().coerceAtLeast(1)
+
+        internal fun <T> renderUnlessKilledTwice(marker: File, render: () -> T?): T? {
+            val killedRenders = runCatching { marker.readText().trim().toInt() }.getOrDefault(0)
+            if (killedRenders >= MAX_KILLED_RENDERS) {
+                return null
+            }
+            runCatching {
+                marker.parentFile?.mkdirs()
+                marker.writeText((killedRenders + 1).toString())
+            }
+            try {
+                return render()
+            } finally {
+                marker.delete()
+            }
+        }
+
+        internal fun trimPlan(files: List<Pair<Long, Long>>): List<Int> {
+            var total = files.sumOf { it.first }
+            val deleted = mutableListOf<Int>()
+            for (index in files.indices.sortedBy { files[it].second }) {
+                if (total <= MAX_DISK_BYTES) break
+                total -= files[index].first
+                deleted.add(index)
+            }
+            return deleted
+        }
+
+        fun debugCacheStatsIfInitialized(): LruCacheStats? {
+            if (!BuildConfig.DEBUG) {
+                return null
+            }
+            return INSTANCE?.debugCacheStats()
+        }
 
         fun getInstance(context: Context): CoverCache {
             INSTANCE?.let { return it }

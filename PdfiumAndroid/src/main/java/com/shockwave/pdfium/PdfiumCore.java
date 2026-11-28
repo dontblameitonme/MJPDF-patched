@@ -36,6 +36,8 @@ public class PdfiumCore {
 
     public static final int MAX_PAGE_TEXT_CHARS = 1_000_000;
 
+    public static final String DEFAULT_HIGHLIGHT_AUTHOR = "MJ PDF";
+
     private static final int FPDF_SAVE_NO_INCREMENTAL = 2;
     private static final int FPDF_SAVE_REMOVE_SECURITY = 3;
 
@@ -51,7 +53,7 @@ public class PdfiumCore {
         }
     }
 
-    private native long nativeOpenDocument(int fd, String password);
+    private native long nativeOpenDocument(int fd, String password) throws IOException;
 
     private native long nativeOpenMemDocument(byte[] data, String password);
 
@@ -123,6 +125,8 @@ public class PdfiumCore {
 
     private native Rect[] nativeGetPageTextBounds(long pagePtr, int start, int count);
 
+    private native Rect[][] nativeGetPageTextBoundsList(long pagePtr, int[] starts, int[] counts);
+
     private native long nativeLoadTextPage(long pagePtr);
 
     private native void nativeCloseTextPage(long textPagePtr);
@@ -142,7 +146,7 @@ public class PdfiumCore {
 
     private native float[] nativeTextGetRects(long textPagePtr, int start, int count);
 
-    private native double[] nativeTextCharMetrics(long textPagePtr, int start, int count);
+    private native Object[] nativeTextCharMetrics(long pagePtr, long textPagePtr, int start, int count);
 
 
     private native boolean nativeCreateAnnotInPage(long pagePtr, int l, int r, int t, int b, int dpi, boolean padding);
@@ -150,8 +154,10 @@ public class PdfiumCore {
     private native boolean nativeCreateHighlightAnnotation(long docPtr, long pagePtr, int pageIndex,
                                                            float[][] rects,
                                                            int r, int g, int b, int a,
+                                                           boolean underline,
+                                                           int inkR, int inkG, int inkB,
                                                            String contents, String groupKey,
-                                                           String creationDate);
+                                                           String creationDate, String author);
 
     private native PdfDocument.HighlightAnnotation[] nativeGetHighlightAnnotations(long pagePtr);
 
@@ -165,7 +171,17 @@ public class PdfiumCore {
     private native PdfDocument.FormField nativeGetFormFieldAtPoint(long docPtr, long pagePtr,
                                                                    float x, float y, float tolerance);
 
+    private native PdfDocument.FormField nativeGetFormFieldByIndex(long docPtr, long pagePtr,
+                                                                    int annotIndex);
+
     private native float[] nativeGetFormFieldRects(long docPtr, long pagePtr);
+
+    private native float[] nativeGetPageImageRegions(long docPtr, long pagePtr);
+
+    private native double[] nativeGetPageObjectRegions(long pagePtr);
+
+    private native boolean nativeRenderPageRegion(long pagePtr, Bitmap bitmap, double left, double bottom,
+                                                  double right, double top);
 
     private native boolean nativeSetFormFieldText(long docPtr, long pagePtr, int annotIndex,
                                                   String text);
@@ -174,7 +190,12 @@ public class PdfiumCore {
                                                      boolean checked);
 
     private native boolean nativeSetHighlightAnnotationColor(long pagePtr, int annotationIndex,
-                                                             String groupKey, int r, int g, int b);
+                                                             String groupKey, int r, int g, int b,
+                                                             int inkR, int inkG, int inkB);
+
+    private native boolean nativeSetHighlightAnnotationStyle(long docPtr, long pagePtr, String groupKey,
+                                                             boolean underline,
+                                                             int inkR, int inkG, int inkB);
 
     private native boolean nativeSetHighlightAnnotationNote(long pagePtr, int annotationIndex,
                                                             String groupKey, String note,
@@ -182,6 +203,29 @@ public class PdfiumCore {
 
     private native boolean nativeRemoveHighlightAnnotation(long pagePtr, int annotationIndex,
                                                            String groupKey);
+
+    private native PdfDocument.PageNote[] nativeGetPageNotes(long pagePtr);
+
+    private native int nativeFirstPageWithNote(long docPtr, int fromPage, int toPage);
+
+    private native boolean nativeReadsNotesWithoutPageContent();
+
+    private native boolean nativeCreateNoteAnnotation(long pagePtr, float[] rect, int r, int g, int b,
+                                                      String contents, String groupKey, String creationDate);
+
+    private native boolean nativeSetNoteAnnotationRect(long pagePtr, int annotationIndex, String groupKey,
+                                                       float[] rect);
+
+    private native boolean nativeSetNoteAnnotationHidden(long pagePtr, int annotationIndex, String groupKey,
+                                                         boolean hidden);
+
+    private native boolean nativeSetNoteAnnotationColor(long pagePtr, int annotationIndex, String groupKey,
+                                                        int r, int g, int b);
+
+    private native boolean nativeSetNoteAnnotationText(long pagePtr, int annotationIndex, String groupKey,
+                                                       String text, String modifiedDate);
+
+    private native boolean nativeRemoveNoteAnnotation(long pagePtr, int annotationIndex, String groupKey);
 
     private native int nativeClearSearchResultAnnot(long pagePtr, int pageIndex);
 
@@ -224,10 +268,21 @@ public class PdfiumCore {
     public PdfDocument newDocument(ParcelFileDescriptor fd, String password) throws IOException {
         PdfDocument document = new PdfDocument();
         document.parcelFileDescriptor = fd;
-        synchronized (lock) {
-            document.mNativeDocPtr = nativeOpenDocument(getNumFd(fd), password);
+        try {
+            synchronized (lock) {
+                document.mNativeDocPtr = nativeOpenDocument(getNumFd(fd), password);
+            }
+            return document;
+        } catch (IOException | RuntimeException | Error failure) {
+            if (fd != null) {
+                try {
+                    fd.close();
+                } catch (IOException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            throw failure;
         }
-        return document;
     }
 
     /** Create new document from bytearray */
@@ -429,15 +484,62 @@ public class PdfiumCore {
         }
     }
 
-    public double[] textCharMetrics(PdfDocument doc, int pageIndex, int start, int count) {
+    public static final class TextCharMetrics {
+        public static final int VALUES_PER_CHAR = 12;
+        public static final int LEGACY_VALUES_PER_CHAR = 9;
+
+        public final double[] values;
+        public final String[] fontNames;
+
+        TextCharMetrics(double[] values, String[] fontNames) {
+            this.values = values;
+            this.fontNames = fontNames;
+        }
+
+        static TextCharMetrics empty() {
+            return new TextCharMetrics(new double[0], new String[0]);
+        }
+
+        static TextCharMetrics fromNative(Object[] raw) {
+            if (raw == null || raw.length != 2) {
+                return empty();
+            }
+            double[] values = raw[0] instanceof double[] ? (double[]) raw[0] : new double[0];
+            String[] fontNames = raw[1] instanceof String[] ? (String[]) raw[1] : new String[0];
+            return new TextCharMetrics(values, fontNames);
+        }
+    }
+
+    public TextCharMetrics textCharMetricsWithFontNames(PdfDocument doc, int pageIndex, int start, int count) {
+        return textCharMetricsWithFontNames(doc, pageIndex, start, count, true);
+    }
+
+    public TextCharMetrics textCharMetricsWithFontNames(PdfDocument doc, int pageIndex, int start, int count,
+                                                        boolean withHeadingTags) {
         synchronized (lock) {
             Long textPagePtr = doc.mNativeTextPagesPtr.get(pageIndex);
             if (textPagePtr == null || textPagePtr == 0L || count <= 0) {
-                return new double[0];
+                return TextCharMetrics.empty();
             }
-            double[] values = nativeTextCharMetrics(textPagePtr, start, count);
-            return values == null ? new double[0] : values;
+            Long pagePtr = withHeadingTags ? doc.mNativePagesPtr.get(pageIndex) : null;
+            long safePagePtr = pagePtr == null ? 0L : pagePtr;
+            return TextCharMetrics.fromNative(nativeTextCharMetrics(safePagePtr, textPagePtr, start, count));
         }
+    }
+
+    public double[] textCharMetrics(PdfDocument doc, int pageIndex, int start, int count) {
+        double[] values = textCharMetricsWithFontNames(doc, pageIndex, start, count, false).values;
+        int stride = TextCharMetrics.VALUES_PER_CHAR;
+        int legacyStride = TextCharMetrics.LEGACY_VALUES_PER_CHAR;
+        if (values.length == 0 || values.length % stride != 0) {
+            return new double[0];
+        }
+        int chars = values.length / stride;
+        double[] legacy = new double[chars * legacyStride];
+        for (int i = 0; i < chars; i++) {
+            System.arraycopy(values, i * stride, legacy, i * legacyStride, legacyStride);
+        }
+        return legacy;
     }
 
     /** Open range of pages and store native pointers in {@link PdfDocument} */
@@ -815,6 +917,10 @@ public class PdfiumCore {
     }
 
     public String normalizeExtractedText(String text) {
+        return normalizeExtractedTextStatic(text);
+    }
+
+    static String normalizeExtractedTextStatic(String text) {
         if (text == null || text.isEmpty()) {
             return "";
         }
@@ -903,9 +1009,35 @@ public class PdfiumCore {
         }
     }
 
+    public Rect[][] getPageTextBounds(PdfDocument doc, int pageIndex, int[] starts, int[] counts) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null || nativePagePtr == 0L || starts.length == 0 || starts.length != counts.length) {
+                return emptyTextBounds(starts.length);
+            }
+            Rect[][] bounds = nativeGetPageTextBoundsList(nativePagePtr, starts, counts);
+            return bounds == null ? emptyTextBounds(starts.length) : bounds;
+        }
+    }
+
+    public static Rect[][] emptyTextBounds(int size) {
+        Rect[][] bounds = new Rect[size][];
+        for (int i = 0; i < size; i++) {
+            bounds[i] = new Rect[0];
+        }
+        return bounds;
+    }
+
     public boolean createHighlightAnnotation(PdfDocument doc, int pageIndex, List<RectF> rects,
                                               int color, String contents, String groupKey,
-                                              String creationDate) {
+                                              String creationDate, String author) {
+        return createHighlightAnnotation(doc, pageIndex, rects, color, false, contents, groupKey, creationDate,
+                author);
+    }
+
+    public boolean createHighlightAnnotation(PdfDocument doc, int pageIndex, List<RectF> rects,
+                                              int color, boolean underline, String contents, String groupKey,
+                                              String creationDate, String author) {
         synchronized (lock) {
             Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
             if (nativePagePtr == null || rects == null || rects.isEmpty()) {
@@ -920,9 +1052,12 @@ public class PdfiumCore {
                 nativeRects[i][2] = rect.right;
                 nativeRects[i][3] = rect.bottom;
             }
+            int ink = UnderlineInk.of(color);
             return nativeCreateHighlightAnnotation(doc.mNativeDocPtr, nativePagePtr, pageIndex, nativeRects,
                     Color.red(color), Color.green(color), Color.blue(color), Color.alpha(color),
-                    contents == null ? "" : contents, groupKey == null ? "" : groupKey, creationDate);
+                    underline, Color.red(ink), Color.green(ink), Color.blue(ink),
+                    contents == null ? "" : contents, groupKey == null ? "" : groupKey, creationDate,
+                    author == null || author.isEmpty() ? DEFAULT_HIGHLIGHT_AUTHOR : author);
         }
     }
 
@@ -969,16 +1104,10 @@ public class PdfiumCore {
                 String[] entries = nativeGetPageFonts(pagePtr);
                 if (entries != null) {
                     for (String entry : entries) {
-                        if (entry == null || entry.isEmpty()) {
-                            continue;
+                        PdfDocument.FontInfo font = parseFontEntry(entry);
+                        if (font != null) {
+                            result.add(font);
                         }
-                        int separator = entry.lastIndexOf('\t');
-                        if (separator <= 0) {
-                            continue;
-                        }
-                        String name = entry.substring(0, separator);
-                        boolean embedded = "1".equals(entry.substring(separator + 1));
-                        result.add(new PdfDocument.FontInfo(name, embedded));
                     }
                 }
             } finally {
@@ -990,6 +1119,19 @@ public class PdfiumCore {
         }
     }
 
+    static PdfDocument.FontInfo parseFontEntry(String entry) {
+        if (entry == null || entry.isEmpty()) {
+            return null;
+        }
+        int separator = entry.lastIndexOf('\t');
+        if (separator <= 0) {
+            return null;
+        }
+        String name = entry.substring(0, separator);
+        boolean embedded = "1".equals(entry.substring(separator + 1));
+        return new PdfDocument.FontInfo(name, embedded);
+    }
+
     public boolean setHighlightAnnotationColor(PdfDocument doc, int pageIndex, int annotationIndex,
                                                String groupKey, int color) {
         synchronized (lock) {
@@ -997,8 +1139,35 @@ public class PdfiumCore {
             if (nativePagePtr == null) {
                 return false;
             }
+            int ink = UnderlineInk.of(color);
             return nativeSetHighlightAnnotationColor(nativePagePtr, annotationIndex, groupKey,
-                    Color.red(color), Color.green(color), Color.blue(color));
+                    Color.red(color), Color.green(color), Color.blue(color),
+                    Color.red(ink), Color.green(ink), Color.blue(ink));
+        }
+    }
+
+    public boolean setHighlightAnnotationStyle(PdfDocument doc, int pageIndex, String groupKey, boolean underline) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null || groupKey == null || groupKey.isEmpty()) {
+                return false;
+            }
+            Integer color = null;
+            PdfDocument.HighlightAnnotation[] annotations = nativeGetHighlightAnnotations(nativePagePtr);
+            if (annotations != null) {
+                for (PdfDocument.HighlightAnnotation annotation : annotations) {
+                    if (annotation != null && annotation.isAppOwned() && groupKey.equals(annotation.getGroupKey())) {
+                        color = annotation.getColor();
+                        break;
+                    }
+                }
+            }
+            if (color == null) {
+                return false;
+            }
+            int ink = UnderlineInk.of(color);
+            return nativeSetHighlightAnnotationStyle(doc.mNativeDocPtr, nativePagePtr, groupKey, underline,
+                    Color.red(ink), Color.green(ink), Color.blue(ink));
         }
     }
 
@@ -1025,6 +1194,113 @@ public class PdfiumCore {
         }
     }
 
+    public List<PdfDocument.PageNote> getPageNotes(PdfDocument doc, int pageIndex) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            List<PdfDocument.PageNote> result = new ArrayList<>();
+            if (nativePagePtr == null) {
+                return result;
+            }
+            PdfDocument.PageNote[] notes = nativeGetPageNotes(nativePagePtr);
+            if (notes != null) {
+                for (PdfDocument.PageNote note : notes) {
+                    if (note != null) {
+                        result.add(note);
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
+    public int firstPageWithNote(PdfDocument doc, int fromPage, int toPage) {
+        synchronized (lock) {
+            return nativeFirstPageWithNote(doc.mNativeDocPtr, fromPage, toPage);
+        }
+    }
+
+    public boolean readsNotesWithoutPageContent() {
+        return nativeReadsNotesWithoutPageContent();
+    }
+
+    public boolean createNoteAnnotation(PdfDocument doc, int pageIndex, RectF rect, int color,
+                                        String contents, String groupKey, String creationDate) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null || rect == null) {
+                return false;
+            }
+            return nativeCreateNoteAnnotation(nativePagePtr, toNativeRect(rect),
+                    Color.red(color), Color.green(color), Color.blue(color),
+                    contents == null ? "" : contents, groupKey == null ? "" : groupKey, creationDate);
+        }
+    }
+
+    public boolean setNoteAnnotationRect(PdfDocument doc, int pageIndex, int annotationIndex,
+                                         String groupKey, RectF rect) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null || rect == null) {
+                return false;
+            }
+            return nativeSetNoteAnnotationRect(nativePagePtr, annotationIndex,
+                    groupKey == null ? "" : groupKey, toNativeRect(rect));
+        }
+    }
+
+    public boolean setNoteAnnotationHidden(PdfDocument doc, int pageIndex, int annotationIndex,
+                                           String groupKey, boolean hidden) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null) {
+                return false;
+            }
+            return nativeSetNoteAnnotationHidden(nativePagePtr, annotationIndex,
+                    groupKey == null ? "" : groupKey, hidden);
+        }
+    }
+
+    public boolean setNoteAnnotationColor(PdfDocument doc, int pageIndex, int annotationIndex,
+                                          String groupKey, int color) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null) {
+                return false;
+            }
+            return nativeSetNoteAnnotationColor(nativePagePtr, annotationIndex,
+                    groupKey == null ? "" : groupKey,
+                    Color.red(color), Color.green(color), Color.blue(color));
+        }
+    }
+
+    public boolean setNoteAnnotationText(PdfDocument doc, int pageIndex, int annotationIndex,
+                                         String groupKey, String text, String modifiedDate) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null) {
+                return false;
+            }
+            return nativeSetNoteAnnotationText(nativePagePtr, annotationIndex,
+                    groupKey == null ? "" : groupKey, text == null ? "" : text, modifiedDate);
+        }
+    }
+
+    public boolean removeNoteAnnotation(PdfDocument doc, int pageIndex, int annotationIndex,
+                                        String groupKey) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null) {
+                return false;
+            }
+            return nativeRemoveNoteAnnotation(nativePagePtr, annotationIndex,
+                    groupKey == null ? "" : groupKey);
+        }
+    }
+
+    private static float[] toNativeRect(RectF rect) {
+        return new float[]{rect.left, rect.top, rect.right, rect.bottom};
+    }
+
     public void clearSearchResultsAnnot(PdfDocument doc, int pageIndex) {
         synchronized (lock) {
             Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
@@ -1046,6 +1322,17 @@ public class PdfiumCore {
         }
     }
 
+    public PdfDocument.FormField getFormFieldByIndex(PdfDocument doc, int pageIndex,
+                                                     int annotationIndex) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null) {
+                return null;
+            }
+            return nativeGetFormFieldByIndex(doc.mNativeDocPtr, nativePagePtr, annotationIndex);
+        }
+    }
+
     public float[] getFormFieldRects(PdfDocument doc, int pageIndex) {
         synchronized (lock) {
             Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
@@ -1054,6 +1341,68 @@ public class PdfiumCore {
             }
             float[] rects = nativeGetFormFieldRects(doc.mNativeDocPtr, nativePagePtr);
             return rects == null ? new float[0] : rects;
+        }
+    }
+
+    public float[] getPageImageRegions(PdfDocument doc, int pageIndex) {
+        synchronized (lock) {
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null) {
+                return new float[0];
+            }
+            float[] regions = nativeGetPageImageRegions(doc.mNativeDocPtr, nativePagePtr);
+            return regions == null ? new float[0] : regions;
+        }
+    }
+
+    public static final class ObjectRegions {
+        public final double[] values;
+        public final boolean truncated;
+
+        ObjectRegions(double[] values, boolean truncated) {
+            this.values = values;
+            this.truncated = truncated;
+        }
+
+        static ObjectRegions fromNative(double[] raw) {
+            if (raw == null || raw.length == 0) {
+                return new ObjectRegions(new double[0], false);
+            }
+            double[] values = new double[raw.length - 1];
+            System.arraycopy(raw, 0, values, 0, values.length);
+            return new ObjectRegions(values, raw[raw.length - 1] != 0.0);
+        }
+    }
+
+    public ObjectRegions getPageObjectRegions(PdfDocument doc, int pageIndex) {
+        synchronized (lock) {
+            if (doc.closed) {
+                return ObjectRegions.fromNative(null);
+            }
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null || nativePagePtr == 0L) {
+                return ObjectRegions.fromNative(null);
+            }
+            return ObjectRegions.fromNative(nativeGetPageObjectRegions(nativePagePtr));
+        }
+    }
+
+    public boolean renderPageRegion(PdfDocument doc, Bitmap bitmap, int pageIndex,
+                                    double left, double bottom, double right, double top) {
+        synchronized (lock) {
+            if (doc.closed || bitmap == null) {
+                return false;
+            }
+            Long nativePagePtr = doc.mNativePagesPtr.get(pageIndex);
+            if (nativePagePtr == null || nativePagePtr == 0L) {
+                return false;
+            }
+            try {
+                return nativeRenderPageRegion(nativePagePtr, bitmap, left, bottom, right, top);
+            } catch (Exception e) {
+                Log.e(TAG, "renderPageRegion: exception thrown from native", e);
+                return false;
+            }
         }
     }
 

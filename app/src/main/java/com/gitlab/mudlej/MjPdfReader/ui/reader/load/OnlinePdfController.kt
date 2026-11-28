@@ -5,7 +5,6 @@ package com.gitlab.mudlej.MjPdfReader.ui.reader.load
 import android.content.DialogInterface
 import android.net.Uri
 import android.os.Environment
-import android.text.InputType
 import android.util.Log
 import android.view.View
 import androidx.core.net.toUri
@@ -13,24 +12,24 @@ import com.gitlab.mudlej.MjPdfReader.R
 import com.gitlab.mudlej.MjPdfReader.ui.reader.DocumentState
 import com.gitlab.mudlej.MjPdfReader.data.OnlineDocumentStore
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityMainBinding
+import com.gitlab.mudlej.MjPdfReader.databinding.DialogOnlinePdfBinding
 import com.gitlab.mudlej.MjPdfReader.ui.reader.MainActivity
+import com.gitlab.mudlej.MjPdfReader.ui.reader.showPickFileState
 import com.gitlab.mudlej.MjPdfReader.core.ui.AppSnackbar
 import com.gitlab.mudlej.MjPdfReader.core.io.canWriteToDownloadFolder
-import com.gitlab.mudlej.MjPdfReader.core.io.urlForLog
-import com.gitlab.mudlej.MjPdfReader.core.net.contentLengthCompat
 import com.gitlab.mudlej.MjPdfReader.core.io.copyFileToDirectory
+import com.gitlab.mudlej.MjPdfReader.core.io.ensurePdfFileName
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
-import com.google.android.material.textfield.TextInputLayout
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
-import javax.net.ssl.SSLException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.reflect.KMutableProperty0
 
 class OnlinePdfController(
     private val activity: MainActivity,
@@ -39,58 +38,67 @@ class OnlinePdfController(
     private val scope: CoroutineScope,
     private val isIncognito: () -> Boolean,
     private val requestSaveToDownloadPermission: () -> Unit,
-    private val loadFromFile: (File) -> Unit,
+    private val loadFromFile: (Uri, File) -> Boolean,
     private val openConfirmedLink: (Uri) -> Unit,
+    pendingDownloadUrl: KMutableProperty0<String?>,
 ) {
 
-    private sealed class DownloadResult {
-        class Success(val file: File?) : DownloadResult()
-        class InsecureRedirect(val target: String) : DownloadResult()
-        data object TooLarge : DownloadResult()
-        data object NotPdf : DownloadResult()
-        data object HttpError : DownloadResult()
-        data object SslError : DownloadResult()
-        data object GenericError : DownloadResult()
-    }
+    private var downloadGeneration = 0L
+    private var freshDownloadUrl: String? = null
 
-    fun showOpenOnlinePdfDialog() {
-        val inputLayout = activity.layoutInflater.inflate(R.layout.input_layout, null) as TextInputLayout
-        inputLayout.hint = activity.getString(R.string.online_pdf_link)
-        inputLayout.setStartIconDrawable(R.drawable.ic_link)
-        inputLayout.editText?.apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-        }
+    var downloadingUrl: String? by pendingDownloadUrl
+        private set
 
-        var confirmedHttpLink: String? = null
+    fun showOpenOnlinePdfDialog(
+        initialUri: Uri? = null,
+        onCancel: (() -> Unit)? = null,
+        onConfirmed: (() -> Unit)? = null,
+    ) {
+        val field = DialogOnlinePdfBinding.inflate(activity.layoutInflater)
+        val inputLayout = field.onlinePdfLinkLayout
+        field.editText.setText(initialUri?.toString().orEmpty())
+
+        var confirmedHttpLink = initialUri
+            ?.takeIf { it.scheme.equals("http", ignoreCase = true) }
+            ?.toString()
         val dialog = MaterialAlertDialogBuilder(activity)
             .setTitle(R.string.open_online_pdf)
-            .setView(inputLayout)
+            .setView(field.root)
             .setPositiveButton(R.string.open_online_pdf, null)
-            .setNegativeButton(R.string.cancel) { dialog, _ -> dialog.dismiss() }
+            .setNegativeButton(R.string.cancel) { dialog, _ ->
+                onCancel?.invoke()
+                dialog.dismiss()
+            }
+            .setOnCancelListener { onCancel?.invoke() }
             .create()
 
         dialog.setOnShowListener {
             val openButton = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+            if (confirmedHttpLink != null) {
+                openButton.setText(R.string.proceed_anyway)
+                inputLayout.error = activity.getString(R.string.http_online_pdf_warning)
+            }
             openButton.setOnClickListener {
                 val link = inputLayout.editText?.text?.toString()?.trim().orEmpty()
                 val uri = link.toUri()
                 inputLayout.error = null
 
-                if (!uri.scheme.isOnlinePdfScheme() || uri.host.isNullOrBlank()) {
+                val linkCheck = checkOnlineLink(uri.scheme, uri.host, link, confirmedHttpLink)
+                if (linkCheck == OnlineLinkCheck.Invalid) {
                     confirmedHttpLink = null
                     openButton.setText(R.string.open_online_pdf)
                     inputLayout.error = activity.getString(R.string.invalid_online_pdf_link)
                     return@setOnClickListener
                 }
 
-                if (uri.scheme.equals("http", ignoreCase = true) && confirmedHttpLink != link) {
+                if (linkCheck == OnlineLinkCheck.NeedsHttpConfirmation) {
                     confirmedHttpLink = link
                     openButton.setText(R.string.proceed_anyway)
                     inputLayout.error = activity.getString(R.string.http_online_pdf_warning)
                     return@setOnClickListener
                 }
 
+                onConfirmed?.invoke()
                 dialog.dismiss()
                 openConfirmedLink(uri)
             }
@@ -98,17 +106,17 @@ class OnlinePdfController(
         dialog.show()
     }
 
-    private fun String?.isOnlinePdfScheme(): Boolean {
-        return equals("http", ignoreCase = true) || equals("https", ignoreCase = true)
-    }
-
     fun downloadOrShowDownloadedFile(uri: Uri) {
-        val file = OnlineDocumentStore.fileFor(activity, uri.toString())
+        val url = uri.toString()
+        if (url == downloadingUrl) {
+            return
+        }
+        val file = OnlineDocumentStore.fileFor(activity, url)
         if (file != null) {
-            loadFromFile(file)
+            showDownloadedFile(uri, file)
         }
         else {
-            startDownload(uri.toString())
+            startDownload(url)
         }
     }
 
@@ -116,16 +124,20 @@ class OnlinePdfController(
         binding.progressBar.isIndeterminate = true
         binding.progressBar.progress = 0
         binding.progressBar.visibility = View.VISIBLE
-        binding.pickFileButton.visibility = View.GONE
+        binding.showPickFileState(false)
+        val generation = ++downloadGeneration
+        downloadingUrl = url
         scope.launch {
             val result = withContext(Dispatchers.IO) { download(url, allowInsecureRedirect) }
-            if (!activity.isDisplayingUri(url)) {
+            if (generation != downloadGeneration || downloadingUrl != url) {
                 return@launch
             }
             when (result) {
                 is DownloadResult.Success -> {
+                    downloadingUrl = null
                     binding.progressBar.isIndeterminate = true
-                    saveToFileAndDisplay(result.file)
+                    freshDownloadUrl = url
+                    showDownloadedFile(url.toUri(), result.file)
                 }
                 is DownloadResult.InsecureRedirect -> askToProceedOverCleartext(url, result.target)
                 is DownloadResult.TooLarge -> showDownloadError(R.string.toast_download_too_large)
@@ -138,7 +150,7 @@ class OnlinePdfController(
     }
 
     private fun askToProceedOverCleartext(url: String, target: String) {
-        activity.hideProgress()
+        binding.progressBar.visibility = View.GONE
         if (activity.isFinishing || activity.isDestroyed) {
             return
         }
@@ -165,118 +177,55 @@ class OnlinePdfController(
     }
 
     private fun download(url: String, allowInsecureRedirect: Boolean): DownloadResult {
-        var currentUrl = URL(url)
-        val startedSecure = currentUrl.protocol.equals("https", ignoreCase = true)
-        var redirects = 0
-        var connection: HttpURLConnection? = null
-        try {
-            while (true) {
-                val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = false
-                    connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = READ_TIMEOUT_MS
-                    setRequestProperty("User-Agent", USER_AGENT)
-                }
-                connection = conn
-                conn.connect()
-                when (val responseCode = conn.responseCode) {
-                    HttpURLConnection.HTTP_OK -> {
-                        val contentLength = conn.contentLengthCompat()
-                        val ceiling = downloadByteCeiling()
-                        if (ceiling <= 0L || contentLength > ceiling) {
-                            Log.e(TAG, "Refusing a download of $contentLength bytes against a ceiling of $ceiling")
-                            return DownloadResult.TooLarge
-                        }
-                        if (contentLength > 0) {
-                            binding.progressBar.post {
-                                binding.progressBar.isIndeterminate = false
-                                binding.progressBar.max = 100
-                            }
-                        }
-                        var lastPercent = -1
-                        val written = OnlineDocumentStore.write(
-                            activity,
-                            url,
-                            isIncognito(),
-                            conn.inputStream,
-                            ceiling,
-                        ) { totalBytes ->
-                            if (contentLength > 0) {
-                                val percent = ((totalBytes * 100) / contentLength).toInt()
-                                if (percent != lastPercent) {
-                                    lastPercent = percent
-                                    binding.progressBar.post { binding.progressBar.progress = percent }
-                                }
-                            }
-                        }
-                        return when (written) {
-                            is OnlineDocumentStore.WriteResult.Stored -> DownloadResult.Success(written.file)
-                            is OnlineDocumentStore.WriteResult.TooLarge -> DownloadResult.TooLarge
-                            is OnlineDocumentStore.WriteResult.NotPdf -> DownloadResult.NotPdf
-                            is OnlineDocumentStore.WriteResult.Failed -> DownloadResult.GenericError
-                        }
-                    }
-                    HttpURLConnection.HTTP_MOVED_PERM,
-                    HttpURLConnection.HTTP_MOVED_TEMP,
-                    HttpURLConnection.HTTP_SEE_OTHER,
-                    HTTP_TEMPORARY_REDIRECT,
-                    HTTP_PERMANENT_REDIRECT -> {
-                        val location = conn.getHeaderField("Location")
-                        if (location == null || redirects >= MAX_REDIRECTS) {
-                            Log.e(TAG, "Redirect could not be followed for URL : ${url.urlForLog()}")
-                            return DownloadResult.HttpError
-                        }
-                        val target = runCatching { URL(currentUrl, location) }.getOrNull()
-                        if (target == null || !target.protocol.isOnlinePdfScheme()) {
-                            Log.e(TAG, "Redirect target is not an http or https address for URL : ${url.urlForLog()}")
-                            return DownloadResult.HttpError
-                        }
-                        val downgrades = startedSecure && target.protocol.equals("http", ignoreCase = true)
-                        if (downgrades && !allowInsecureRedirect) {
-                            Log.e(TAG, "Redirect downgrades to cleartext for URL : ${url.urlForLog()}")
-                            return DownloadResult.InsecureRedirect(target.toString())
-                        }
-                        redirects++
-                        currentUrl = target
-                        conn.disconnect()
-                    }
-                    else -> {
-                        Log.e(TAG, "Error during http request, response code : $responseCode")
-                        return DownloadResult.HttpError
+        var lastPercent = -1
+        return PdfDownloader(
+            openConnection = { it.openConnection() as HttpURLConnection },
+            byteCeiling = ::downloadByteCeiling,
+            store = { source, input, ceiling, progress ->
+                OnlineDocumentStore.write(activity, source, isIncognito(), input(), ceiling, progress)
+            },
+            onProgress = { totalBytes, contentLength ->
+                if (contentLength > 0) {
+                    val percent = ((totalBytes * 100) / contentLength).toInt()
+                    if (percent != lastPercent) {
+                        lastPercent = percent
+                        binding.progressBar.post { binding.progressBar.progress = percent }
                     }
                 }
-            }
-        } catch (e: SSLException) {
-            Log.e(TAG, "Error cannot get file at URL : ${url.urlForLog()}", e)
-            return DownloadResult.SslError
-        } catch (e: IOException) {
-            Log.e(TAG, "Error cannot get file at URL : ${url.urlForLog()}", e)
-            return DownloadResult.GenericError
-        } catch (e: Exception) {
-            Log.e(TAG, "Error cannot get file at URL : ${url.urlForLog()}", e)
-            return DownloadResult.GenericError
-        } finally {
-            connection?.disconnect()
-        }
+            },
+            onContentLength = { contentLength ->
+                if (contentLength > 0) {
+                    binding.progressBar.post {
+                        binding.progressBar.isIndeterminate = false
+                        binding.progressBar.max = 100
+                    }
+                }
+            },
+        ).download(url, allowInsecureRedirect)
     }
 
     private fun showDownloadError(messageRes: Int) {
+        downloadingUrl = null
         activity.hideProgress()
         if (binding.pdfView.pageCount == 0) {
-            binding.pickFileButton.visibility = View.VISIBLE
+            binding.showPickFileState(true)
         }
         AppSnackbar.make(binding.root, messageRes, Snackbar.LENGTH_LONG).show()
     }
 
-    fun saveToFileAndDisplay(file: File?) {
+    private fun showDownloadedFile(uri: Uri, file: File?) {
         if (file == null) {
             showDownloadError(R.string.toast_generic_download_error)
             return
         }
-        loadFromFile(file)
-        if (!isIncognito()) {
-            saveToDownloadFolderIfAllowed(file)
+        if (!loadFromFile(uri, file)) {
+            return
+        }
+        if (freshDownloadUrl == uri.toString()) {
+            freshDownloadUrl = null
+            if (!isIncognito()) {
+                saveToDownloadFolderIfAllowed(file)
+            }
         }
     }
 
@@ -303,7 +252,7 @@ class OnlinePdfController(
     }
 
     private fun trySaveToDownloads(file: File, showSuccessMessage: Boolean) {
-        val finalName = pdf.name
+        val finalName = ensurePdfFileName(pdf.name)
         scope.launch {
             val saved = withContext(Dispatchers.IO) {
                 val downloadDirectory =
@@ -340,14 +289,24 @@ class OnlinePdfController(
 
     private companion object {
         const val TAG = "OnlinePdfController"
-        const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
-        const val CONNECT_TIMEOUT_MS = 20_000
-        const val READ_TIMEOUT_MS = 30_000
-        const val MAX_REDIRECTS = 5
         const val MAX_DOWNLOAD_BYTES = 4L * 1024 * 1024 * 1024
         const val FREE_SPACE_RESERVE_BYTES = 250L * 1024 * 1024
-        const val HTTP_TEMPORARY_REDIRECT = 307
-        const val HTTP_PERMANENT_REDIRECT = 308
     }
+}
+
+internal enum class OnlineLinkCheck { Invalid, NeedsHttpConfirmation, Open }
+
+internal fun checkOnlineLink(
+    scheme: String?,
+    host: String?,
+    link: String,
+    confirmedHttpLink: String?,
+): OnlineLinkCheck = when {
+    !scheme.isOnlinePdfScheme() || host.isNullOrBlank() -> OnlineLinkCheck.Invalid
+    scheme.equals("http", ignoreCase = true) && confirmedHttpLink != link -> OnlineLinkCheck.NeedsHttpConfirmation
+    else -> OnlineLinkCheck.Open
+}
+
+internal fun String?.isOnlinePdfScheme(): Boolean {
+    return equals("http", ignoreCase = true) || equals("https", ignoreCase = true)
 }

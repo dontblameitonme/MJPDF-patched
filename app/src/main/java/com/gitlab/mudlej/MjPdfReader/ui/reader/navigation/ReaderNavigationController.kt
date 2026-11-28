@@ -6,15 +6,18 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import com.github.barteksc.pdfviewer.PDFView
-import com.github.barteksc.pdfviewer.link.DefaultLinkHandler
 import com.github.barteksc.pdfviewer.link.LinkHandler
 import com.github.barteksc.pdfviewer.model.LinkTapEvent
 import com.gitlab.mudlej.MjPdfReader.R
+import com.gitlab.mudlej.MjPdfReader.core.ui.openDocumentLink
 import com.gitlab.mudlej.MjPdfReader.data.Preferences
 import com.gitlab.mudlej.MjPdfReader.ui.reader.DocumentState
 import android.graphics.RectF
 import com.gitlab.mudlej.MjPdfReader.pdf.PDF
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.gitlab.mudlej.MjPdfReader.pdf.SearchResult
 import com.gitlab.mudlej.MjPdfReader.pdf.grantPdfReadAccess
 import com.gitlab.mudlej.MjPdfReader.databinding.ActivityMainBinding
@@ -48,10 +51,15 @@ class ReaderNavigationController(
     private val launchLinks: (Intent) -> Unit,
     private val launchSearch: (Intent) -> Unit,
     private val launchGoToPageGrid: (Intent) -> Unit,
+    private val onSearchBarTopBottomChanged: (Int) -> Unit = {},
+    private val showHighlightCard: (PDFView.HighlightAnnotation) -> Unit = {},
+    private val showNoteCard: (PDFView.PageNote) -> Unit = {},
 ) {
 
     private val searchNavigationController =
-        SearchNavigationController(activity, binding, pdf, pref, isIncognito, historyManager, scope, launchSearch)
+        SearchNavigationController(
+            activity, binding, pdf, pref, isIncognito, historyManager, scope, launchSearch, onSearchBarTopBottomChanged,
+        )
     private val tableOfContentsSnackbar = JumpBackSnackbar(binding.root)
     private val linkJumpSnackbar = JumpBackSnackbar(binding.root)
     private var tableOfContentsState = TableOfContentsState()
@@ -166,6 +174,21 @@ class ReaderNavigationController(
         searchNavigationController.startQuery(query, ignoreAccents)
     }
 
+    fun setAsideJumpBackPopups(): () -> Unit {
+        tableOfContentsSnackbar.setAside()
+        linkJumpSnackbar.setAside()
+        return {
+            tableOfContentsSnackbar.bringBack()
+            linkJumpSnackbar.bringBack()
+        }
+    }
+
+    fun dismissJumpBackPopupsIfDisabled() {
+        if (pref.getShowJumpBackPopup()) return
+        tableOfContentsSnackbar.dismiss()
+        linkJumpSnackbar.dismiss()
+    }
+
     fun resetTableOfContentsState() {
         tableOfContentsSnackbar.dismiss()
         tableOfContentsState = TableOfContentsState()
@@ -213,6 +236,16 @@ class ReaderNavigationController(
         if (resultCode == PDF.TABLE_OF_CONTENTS_RESULT_OK) {
             val pageIndex = intent?.getIntExtra(PDF.chosenTableOfContentsEntryKey, pdf.pageNumber) ?: return
             historyManager.recordJump(ReaderHistoryManager.Origin.BOOKMARK, pageIndex)
+            if (intent.getBooleanExtra(PDF.chosenPageNoteKey, false)) {
+                @Suppress("DEPRECATION")
+                focusOnNote(
+                    pageIndex,
+                    intent.getStringExtra(PDF.chosenHighlightGroupKey).orEmpty(),
+                    intent.getIntExtra(PDF.chosenHighlightAnnotationIndexKey, -1),
+                    intent.getParcelableExtra(PDF.chosenHighlightBoundsKey),
+                )
+                return
+            }
             @Suppress("DEPRECATION")
             focusOnHighlight(
                 pageIndex,
@@ -237,8 +270,76 @@ class ReaderNavigationController(
         }
         val targetZoom = max(binding.pdfView.zoom, binding.pdfView.midZoom)
             .coerceAtMost(binding.pdfView.maxZoom)
-        if (binding.pdfView.focusOnPdfRect(pageIndex, bounds, targetZoom) == null) {
+        val focusedBounds = binding.pdfView.focusOnPdfRect(pageIndex, bounds, targetZoom)
+        if (focusedBounds == null) {
             binding.pdfView.jumpTo(pageIndex)
+            return
+        }
+        openHighlightCard(pageIndex, groupKey, annotationIndex, focusedBounds)
+    }
+
+    private fun focusOnNote(pageIndex: Int, groupKey: String, annotationIndex: Int, bounds: RectF?) {
+        val pdfView = binding.pdfView
+        if (bounds == null) {
+            pdfView.jumpTo(pageIndex)
+            return
+        }
+        val targetZoom = max(pdfView.zoom, pdfView.midZoom).coerceAtMost(pdfView.maxZoom)
+        val focusedBounds = pdfView.focusOnPdfRect(pageIndex, bounds, targetZoom)
+        if (focusedBounds == null) {
+            pdfView.jumpTo(pageIndex)
+            return
+        }
+        val documentUri = pdf.uri
+        scope.launch {
+            val note = withContext(Dispatchers.IO) {
+                pdfView.getPageNotes(pageIndex).firstOrNull { note ->
+                    if (groupKey.isNotEmpty()) note.groupKey == groupKey else note.annotationIndex == annotationIndex
+                }
+            } ?: return@launch
+            if (pdf.uri != documentUri) {
+                return@launch
+            }
+            showNoteCard(
+                PDFView.PageNote(
+                    note.pageIndex,
+                    note.annotationIndex,
+                    note.groupKey,
+                    note.pdfBounds,
+                    focusedBounds,
+                    note.color,
+                    note.text,
+                    note.author,
+                    note.date,
+                    note.editable,
+                    note.appDrawn,
+                ),
+            )
+        }
+    }
+
+    private fun openHighlightCard(pageIndex: Int, groupKey: String?, annotationIndex: Int, viewBounds: RectF) {
+        val pdfView = binding.pdfView
+        val documentUri = pdf.uri
+        scope.launch {
+            val annotation = withContext(Dispatchers.IO) {
+                pdfView.readHighlightAnnotationOffMainThread(pageIndex, groupKey, annotationIndex)
+            } ?: return@launch
+            if (pdf.uri != documentUri) {
+                return@launch
+            }
+            showHighlightCard(
+                PDFView.HighlightAnnotation(
+                    annotation.pageIndex,
+                    annotation.annotationIndex,
+                    annotation.groupKey,
+                    viewBounds,
+                    annotation.pdfBounds,
+                    annotation.quote,
+                    annotation.note,
+                    annotation.underline,
+                ),
+            )
         }
     }
 
@@ -261,7 +362,7 @@ class ReaderNavigationController(
         if (resultCode == Activity.RESULT_OK) {
             val pageIndex = intent?.getIntExtra(PDF.pageNumberKey, pdf.pageNumber) ?: return
             val pageCount = binding.pdfView.pageCount
-            val boundedPageIndex = if (pageCount > 0) pageIndex.coerceIn(0, pageCount - 1) else pageIndex.coerceAtLeast(0)
+            val boundedPageIndex = textModeResultPage(pageIndex, pageCount)
             historyManager.recordJump(ReaderHistoryManager.Origin.TEXT_MODE, boundedPageIndex)
             binding.pdfView.jumpTo(boundedPageIndex)
         }
@@ -278,7 +379,7 @@ class ReaderNavigationController(
     fun handleLinksResult(resultCode: Int, intent: Intent?) {
         if (resultCode == PDF.LINK_RESULT_OK) {
             val pageNumber = intent?.getIntExtra(PDF.linkResultKey, pdf.pageNumber) ?: return
-            val pageIndex = pageNumber - 1
+            val pageIndex = linksResultPage(pageNumber)
             historyManager.recordJump(ReaderHistoryManager.Origin.LINK, pageIndex)
             binding.pdfView.jumpTo(pageIndex)
         }
@@ -310,7 +411,7 @@ class ReaderNavigationController(
     private fun showTableOfContentsJumpBackSnackbar() {
         resetSearchResultState()
         linkJumpSnackbar.dismiss()
-        tableOfContentsSnackbar.show(activity.getString(R.string.back_to_table_of_contents)) {
+        showJumpBack(tableOfContentsSnackbar, activity.getString(R.string.back_to_table_of_contents)) {
             showTableOfContents()
         }
     }
@@ -318,16 +419,25 @@ class ReaderNavigationController(
     private fun showLinkJumpBackSnackbar(originPageIndex: Int, originViewState: PDFView.ViewState?) {
         resetSearchResultState()
         tableOfContentsSnackbar.dismiss()
-        linkJumpSnackbar.show(activity.getString(R.string.back_to_page, originPageIndex + 1)) {
+        showJumpBack(linkJumpSnackbar, activity.getString(R.string.back_to_page, originPageIndex + 1)) {
             if (!binding.pdfView.applyViewState(originViewState)) {
                 binding.pdfView.jumpTo(originPageIndex)
             }
         }
     }
 
-    private inner class BackTrackingLinkHandler : LinkHandler {
-        private val defaultLinkHandler = DefaultLinkHandler(binding.pdfView)
+    private fun showJumpBack(snackbar: JumpBackSnackbar, message: String, onTap: () -> Unit) {
+        val session = JumpBackPopupSession.current
+        val show = session.nextShow(pref.getShowJumpBackPopup())
+        if (show == JumpBackPopupShow.NONE) {
+            snackbar.dismiss()
+            return
+        }
+        val onHide = if (show == JumpBackPopupShow.WITH_HIDE) session::hideForSession else null
+        snackbar.show(message, onHideForSession = onHide, onTap = onTap)
+    }
 
+    private inner class BackTrackingLinkHandler : LinkHandler {
         override fun handleLinkEvent(event: LinkTapEvent) {
             val destPageIndex = event.link.destPageIdx
             if (event.link.uri.isNullOrEmpty() && destPageIndex != null) {
@@ -337,8 +447,15 @@ class ReaderNavigationController(
                 binding.pdfView.jumpTo(destPageIndex)
                 showLinkJumpBackSnackbar(originPageIndex, originViewState)
             } else {
-                defaultLinkHandler.handleLinkEvent(event)
+                event.link.uri?.takeIf { it.isNotEmpty() }?.let {
+                    openDocumentLink(binding.root, it)
+                }
             }
         }
     }
 }
+
+internal fun textModeResultPage(pageIndex: Int, pageCount: Int): Int =
+    if (pageCount > 0) pageIndex.coerceIn(0, pageCount - 1) else pageIndex.coerceAtLeast(0)
+
+internal fun linksResultPage(pageNumber: Int): Int = pageNumber - 1
